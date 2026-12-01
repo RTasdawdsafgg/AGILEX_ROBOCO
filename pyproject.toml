@@ -1,5 +1,19 @@
 [project]
 name = "arm-env"
 version = "0.1.0"
+description = "UMA teleoperation tools for AgileX arms"
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "numpy>=1.26",
+    "pyagxarm",
+    "uma-sdk",
+]
+
+[tool.uv]
+# 本仓库只是一个工具集，根目录没有要构建/安装的 Python 包。
+package = false
+
+[tool.uv.sources]
+# 官方 SDK 直接以 editable 方式引用 3rdparty 里的 submodule 源码。
+pyagxarm = { path = "3rdparty/pyAgxArm", editable = true }
+uma-sdk = { path = "3rdparty/UMA_SDK/python", editable = true }
