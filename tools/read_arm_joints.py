@@ -3,7 +3,7 @@
 
 Read-only: it never enables or moves the arm.
 
-Usage (run from /home/tulakalthn/arm_env):
+Usage (run from the repository root):
     .venv/bin/python tools/read_arm_joints.py --robot piper --can can0
     .venv/bin/python tools/read_arm_joints.py --robot nero  --can can0 --hz 20 --motor
 

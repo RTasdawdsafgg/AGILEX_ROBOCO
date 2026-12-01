@@ -23,7 +23,7 @@ Safe defaults:
 For the fixed Piper X runner (handle can0 -> arm can1, 10% speed), use
 tools/teleop_piperx.py.
 
-Run from /home/tulakalthn/arm_env:
+Run from the repository root:
 
     .venv/bin/python tools/teleop_piper_test.py                 # sim, piper_x
     .venv/bin/python tools/teleop_piper_test.py --robot piper   # plain Piper

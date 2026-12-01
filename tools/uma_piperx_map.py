@@ -24,13 +24,17 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 import select
 import sys
 import time
 
 import numpy as np
 
-SDK_PATH = "/mnt/d/Project/Multiple_Project/AgilexRobotics/SDK/UMA_SDK/python"
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_REPO_ROOT = os.path.dirname(_HERE)
+# 优先使用仓库内 submodule；若未初始化则回退到 venv 里 editable 安装的包。
+SDK_PATH = os.path.join(_REPO_ROOT, "3rdparty", "UMA_SDK", "python")
 
 # ---------------------------------------------------------------- piper_x 模型
 # 与 pyAgxArm/api/constants.py 的 ROBOT_MDH_PRESET["piper_x"] 一致 (d, a, alpha, theta_offset)
@@ -360,7 +364,7 @@ def main():
     if args.selftest:
         sys.exit(0 if selftest() else 1)
 
-    if SDK_PATH not in sys.path:
+    if os.path.isdir(SDK_PATH) and SDK_PATH not in sys.path:
         sys.path.insert(0, SDK_PATH)
     from uma_sdk import UmaBase
 

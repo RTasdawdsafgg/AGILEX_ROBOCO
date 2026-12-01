@@ -19,7 +19,7 @@ What it does
 * ESC exits. On exit the last measured pose is commanded (motors stay
   enabled), so the arm holds instead of jumping.
 
-Run from /home/tulakalthn/arm_env:
+Run from the repository root:
 
     .venv/bin/python tools/teleop_piperx_left.py                 # dry run
     .venv/bin/python tools/teleop_piperx_left.py --live          # drive arm

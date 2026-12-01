@@ -34,10 +34,12 @@ import time
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 
-AGX_PATH = "/mnt/d/Project/Multiple_Project/AgilexRobotics/SDK/pyAgxArm"
-UMA_PATH = "/mnt/d/Project/Multiple_Project/AgilexRobotics/SDK/UMA_SDK/python"
+# 官方包：优先用 3rdparty submodule 内的源码；未初始化时回退到 venv 安装。
+AGX_PATH = os.path.join(REPO_ROOT, "3rdparty", "pyAgxArm")
+UMA_PATH = os.path.join(REPO_ROOT, "3rdparty", "UMA_SDK", "python")
 
 from uma_piperx_map import (  # noqa: E402
     ENC_IDX,
@@ -169,7 +171,8 @@ def render(s):
 
 class Slave:
     def __init__(self, channel, firmware, speed):
-        sys.path.insert(0, AGX_PATH)
+        if os.path.isdir(AGX_PATH) and AGX_PATH not in sys.path:
+            sys.path.insert(0, AGX_PATH)
         from pyAgxArm import create_agx_arm_config, AgxArmFactory, ArmModel
 
         cfg = create_agx_arm_config(
@@ -340,7 +343,8 @@ def main():
         return 0 if ok else 1
 
     print("连接示教器 ...")
-    sys.path.insert(0, UMA_PATH)
+    if os.path.isdir(UMA_PATH) and UMA_PATH not in sys.path:
+        sys.path.insert(0, UMA_PATH)
     try:
         from uma_sdk import UmaBase
 

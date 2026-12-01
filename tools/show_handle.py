@@ -3,7 +3,7 @@
 
 Read-only: sends no reset, motor or light command.
 
-Run from /home/tulakalthn/arm_env:
+Run from the repository root:
 
     .venv/bin/python tools/show_handle.py --can can0
     .venv/bin/python tools/show_handle.py --can right_uma --hz 20

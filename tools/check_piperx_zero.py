@@ -4,7 +4,7 @@
 Checks that all reported joint angles are within --tol of 0 degrees.
 It never enables, moves, resets or calibrates the arm.
 
-Run from /home/tulakalthn/arm_env:
+Run from the repository root:
 
     .venv/bin/python tools/check_piperx_zero.py                 # live, can1
     .venv/bin/python tools/check_piperx_zero.py --tol 0.2

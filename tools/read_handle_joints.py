@@ -3,7 +3,7 @@
 
 Read-only: sends no reset or motion command.
 
-Usage (run from /home/tulakalthn/arm_env):
+Usage (run from the repository root):
     .venv/bin/python tools/read_handle_joints.py --can can0
     .venv/bin/python tools/read_handle_joints.py --can can0 --hz 20
 """
