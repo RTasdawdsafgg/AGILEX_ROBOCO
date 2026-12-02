@@ -8,7 +8,7 @@ commands, or claims the CAN buses exclusively.
 Run from the repository root:
 
     uv run python tools/can_dashboard.py
-    uv run python tools/can_dashboard.py --handle-can can0 --arm-can can1
+    uv run python tools/can_dashboard.py --handle-can can_lh --arm-can can_la
 """
 
 from __future__ import annotations
@@ -141,7 +141,7 @@ def discover_buses(seconds: float = 0.4):
 
 
 def load_expected_mapping():
-    """Parse can0/can1 -> USB serial from the repository's udev rule."""
+    """Parse can_lh/can_la -> USB serial from the repository's udev rule."""
     try:
         text = open(RULE_SRC, encoding="utf-8").read()
     except OSError:
@@ -691,10 +691,10 @@ def parse_args():
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    p.add_argument("--handle-can", default="can0",
-                   help="left handle CAN interface (default can0)")
-    p.add_argument("--arm-can", default="can1",
-                   help="left arm CAN interface (default can1)")
+    p.add_argument("--handle-can", default="can_lh",
+                   help="left handle CAN interface (default can_lh)")
+    p.add_argument("--arm-can", default="can_la",
+                   help="left arm CAN interface (default can_la)")
     p.add_argument("--robot", default="piper_x", choices=("piper_x", "piper"))
     p.add_argument("--hz", type=float, default=10.0,
                    help="display refresh rate (default 10)")

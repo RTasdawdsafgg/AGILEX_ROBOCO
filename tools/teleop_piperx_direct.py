@@ -75,8 +75,8 @@ def parse_args():
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    p.add_argument("--handle-can", default="can0")
-    p.add_argument("--arm-can", default="can1")
+    p.add_argument("--handle-can", default="can_lh")
+    p.add_argument("--arm-can", default="can_la")
     p.add_argument("--robot", default="piper_x", choices=("piper_x", "piper"))
     p.add_argument("--speed", type=int, default=10,
                    help="speed percent; hard-capped at 10")

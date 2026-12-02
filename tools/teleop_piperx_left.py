@@ -80,6 +80,9 @@ ENC_IDX = (1, 2, 3)
 READY_Q = (0.0, 0.8, -0.8, 0.0, 0.5, 0.0)
 INNER_KEY = {"left": 0x02, "right": 0x01}
 DOUBLE_CLICK = 2
+# A disabled arm sags a few degrees past the J2/J3 preset limits; the startup
+# homing pulls it back. Treat small excursions as a warning, not a hard fault.
+LIMIT_TOLERANCE_DEG = 5.0
 CLICK_NAMES = {0: "-", 1: "single", 2: "double", 3: "long"}
 GREEN = "\x1b[32m"
 RED = "\x1b[31m"
@@ -115,9 +118,9 @@ def parse_args(argv=None):
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     p.add_argument("--handle-can", default=None,
-                   help="handle CAN hint (default: left=can0, right=can3)")
+                   help="handle CAN hint (default: left=can_lh, right=can_rh)")
     p.add_argument("--arm-can", default=None,
-                   help="arm CAN hint (default: left=can1, right=can2)")
+                   help="arm CAN hint (default: left=can_la, right=can_ra)")
     p.add_argument("--robot", default="piper_x", choices=("piper_x", "piper"))
     p.add_argument("--side", default="left", choices=("left", "right"),
                    help="handle side; selects the inner key id (left=0x02)")
@@ -301,7 +304,12 @@ def precheck_state(robot, q, lo, hi, check_limits: bool = True):
             hard.append(f"控制器故障码=0x{err:04X}")
     if check_limits:
         for i, value in enumerate(q):
-            if value < lo[i] - 1e-6 or value > hi[i] + 1e-6:
+            excess = (
+                value - lo[i] if value < lo[i]
+                else value - hi[i] if value > hi[i]
+                else 0.0
+            )
+            if abs(excess) > math.radians(LIMIT_TOLERANCE_DEG) + 1e-9:
                 hard.append(
                     f"J{i + 1}={math.degrees(value):+.3f}° 超出关节限位"
                 )

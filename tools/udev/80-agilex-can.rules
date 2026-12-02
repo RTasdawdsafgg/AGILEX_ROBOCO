@@ -4,34 +4,41 @@
 # plug order / reboot cannot swap handle and arm buses.
 #
 # Convention:
-#   can0 = left UMA handle     can1 = left Piper X arm
-#   can2 = right Piper X arm   can3 = right UMA handle
+#   can_lh = left UMA handle     can_la = left Piper X arm
+#   can_ra = right Piper X arm   can_rh = right UMA handle
+#
+# The target names must NOT be can0..can3. gs_usb hands out canN by USB
+# enumeration order, so by the time this rule runs all four names are already
+# taken; renaming can0<->can3 is a permutation of occupied names and every
+# rename fails with EEXIST ("Failed to rename network interface ...: File
+# exists"), which udev drops without retrying. Distinct names have no
+# collision, so the rename always succeeds regardless of plug order.
 #
 # Install with:
 #   sudo tools/install_can_udev.sh
 #
 # Verify the serials on this machine with:
-#   udevadm info --query=property --path=/sys/class/net/can0 | grep ID_SERIAL_SHORT
-#   udevadm info --query=property --path=/sys/class/net/can1 | grep ID_SERIAL_SHORT
-#   udevadm info --query=property --path=/sys/class/net/can2 | grep ID_SERIAL_SHORT
-#   udevadm info --query=property --path=/sys/class/net/can3 | grep ID_SERIAL_SHORT
+#   udevadm info --query=property --path=/sys/class/net/can_lh | grep ID_SERIAL_SHORT
+#   udevadm info --query=property --path=/sys/class/net/can_la | grep ID_SERIAL_SHORT
+#   udevadm info --query=property --path=/sys/class/net/can_ra | grep ID_SERIAL_SHORT
+#   udevadm info --query=property --path=/sys/class/net/can_rh | grep ID_SERIAL_SHORT
 
-# Left UMA teaching handle -> can0
+# Left UMA teaching handle -> can_lh
 SUBSYSTEM=="net", ACTION=="add", SUBSYSTEMS=="usb", \
   ATTRS{idVendor}=="1d50", ATTRS{idProduct}=="606f", \
-  ATTRS{serial}=="004A00254C48570820373330", NAME="can0"
+  ATTRS{serial}=="004A00254C48570820373330", NAME="can_lh"
 
-# Left Piper X arm -> can1
+# Left Piper X arm -> can_la
 SUBSYSTEM=="net", ACTION=="add", SUBSYSTEMS=="usb", \
   ATTRS{idVendor}=="1d50", ATTRS{idProduct}=="606f", \
-  ATTRS{serial}=="003300384648570A20303731", NAME="can1"
+  ATTRS{serial}=="003300384648570A20303731", NAME="can_la"
 
-# Right Piper X arm -> can2
+# Right Piper X arm -> can_ra
 SUBSYSTEM=="net", ACTION=="add", SUBSYSTEMS=="usb", \
   ATTRS{idVendor}=="1d50", ATTRS{idProduct}=="606f", \
-  ATTRS{serial}=="0041003C4148570C20343133", NAME="can2"
+  ATTRS{serial}=="0041003C4148570C20343133", NAME="can_ra"
 
-# Right UMA teaching handle -> can3
+# Right UMA teaching handle -> can_rh
 SUBSYSTEM=="net", ACTION=="add", SUBSYSTEMS=="usb", \
   ATTRS{idVendor}=="1d50", ATTRS{idProduct}=="606f", \
-  ATTRS{serial}=="004100304C48570A20373330", NAME="can3"
+  ATTRS{serial}=="004100304C48570A20373330", NAME="can_rh"

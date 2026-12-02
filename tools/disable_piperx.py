@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Disable the Piper X motors on CAN (default can1).
+"""Disable the Piper X motors on CAN (default can_la).
 
 Dry-run unless --yes is given: without it the script only prints the current
 angles and motor state. Disabling releases the motors, so support the arm or
@@ -24,7 +24,7 @@ def parse_args():
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    p.add_argument("--can", default="can1", help="SocketCAN interface (default: can1)")
+    p.add_argument("--can", default="can_la", help="SocketCAN interface (default: can_la)")
     p.add_argument("--robot", default="piper_x", choices=("piper_x", "piper"))
     p.add_argument("--yes", action="store_true",
                    help="actually send the disable command")

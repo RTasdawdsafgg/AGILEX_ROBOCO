@@ -4,8 +4,8 @@
 Read-only: it never enables or moves the arm.
 
 Usage (run from the repository root):
-    .venv/bin/python tools/read_arm_joints.py --robot piper --can can0
-    .venv/bin/python tools/read_arm_joints.py --robot nero  --can can0 --hz 20 --motor
+    .venv/bin/python tools/read_arm_joints.py --robot piper --can can_la
+    .venv/bin/python tools/read_arm_joints.py --robot nero  --can can_la --hz 20 --motor
 
 Firmware profile is auto-detected from the arm (same flow as the official
 pyAgxArm demo), so it works across Piper/Nero firmware revisions.
@@ -37,8 +37,8 @@ def parse_args():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--robot", default="piper", choices=ROBOTS,
                    help="arm model (default: piper)")
-    p.add_argument("--can", default="can0",
-                   help="SocketCAN interface name (default: can0)")
+    p.add_argument("--can", default="can_la",
+                   help="SocketCAN interface name (default: can_la)")
     p.add_argument("--hz", type=float, default=10.0,
                    help="print rate in Hz (default: 10)")
     p.add_argument("--motor", action="store_true",

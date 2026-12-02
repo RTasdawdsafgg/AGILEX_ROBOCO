@@ -76,7 +76,7 @@ uv sync
 uv sync                 # 按 lock 同步环境（会删除 lock 之外的包）
 uv sync --inexact       # 同上，但保留你临时装的多余包
 uv sync --locked        # CI 用：lock 与 pyproject 不一致就报错
-uv run python tools/show_handle.py --can can0   # 自动 sync 后运行
+uv run python tools/show_handle.py --can can_lh   # 自动 sync 后运行
 ```
 
 `uv run` 是推荐运行方式，它会先保证环境同步，再执行命令。
@@ -137,12 +137,12 @@ colcon build
 推荐统一用 `uv run`（示例在仓库根目录执行）：
 
 ```bash
-uv run python tools/show_handle.py --can can0
-uv run python tools/read_arm_joints.py --robot piper_x --can can1
+uv run python tools/show_handle.py --can can_lh
+uv run python tools/read_arm_joints.py --robot piper_x --can can_la
 uv run python tools/teleop_piperx_left.py --live
 uv run python tools/teleop_piperx_left.py --live --imu-mode world
 
-# 双侧同时遥操作：can0/can1 + can3/can2，速度上限 10%
+# 双侧同时遥操作：can_lh/can_la + can_rh/can_ra，速度上限 10%
 uv run python tools/teleop_piperx_dual.py --live
 uv run python tools/teleop_piperx_dual.py --live --sides left
 uv run python tools/teleop_piperx_dual.py --live --log dual_errors.log
@@ -167,7 +167,7 @@ world 模式的 IMU 安装旋转默认
 
 ```bash
 source .venv/bin/activate
-python tools/show_handle.py --can can0
+python tools/show_handle.py --can can_lh
 ```
 
 `tools/teleop_piperx.py` 和 `tools/uma_piperx_map.py` 会优先从
@@ -180,10 +180,10 @@ venv 里 editable 安装的包。
 
 | 接口 | 设备 | USB 序列号（本机） |
 |---|---|---|
-| `can0` | 左示教器 | `004A00254C48570820373330` |
-| `can1` | 左 Piper X | `003300384648570A20303731` |
-| `can2` | 右 Piper X | `0041003C4148570C20343133` |
-| `can3` | 右示教器 | `004100304C48570A20373330` |
+| `can_lh` | 左示教器 | `004A00254C48570820373330` |
+| `can_la` | 左 Piper X | `003300384648570A20303731` |
+| `can_ra` | 右 Piper X | `0041003C4148570C20343133` |
+| `can_rh` | 右示教器 | `004100304C48570A20373330` |
 
 USB-CAN 适配器按插拔顺序枚举时可能互换，仓库提供了按 USB 序列号绑定的
 udev 规则：
@@ -196,17 +196,25 @@ ip -brief link show type can
 
 规则文件在 `tools/udev/80-agilex-can.rules`，每个适配器按 USB 序列号绑定到
 唯一接口名。工具启动时会读取该规则文件，并核对实际接口的序列号；不一致
-（例如未安装 udev 规则、插拔顺序变了）会直接报错，而不是继续动作。
+（例如未安装 udev 规则）会直接报错，而不是继续动作。
 
-`ensure_can_buses()` 的自动识别只在**同一侧**的接口内进行（左=`can0/can1`，
-右=`can3/can2`），不会因为另一侧没插而跨侧回退。`teleop_piperx_left.py
---side right` 默认使用 `can3/can2`。
+接口名故意不是 `can0..can3`：`gs_usb` 会先按 USB 枚举顺序把 `can0..can3`
+全部占掉，udev 再想把它们互相改名就是“占着名字换名字”，目标名一定已被其他
+适配器占用，`systemd-udevd` 报 `Failed to rename network interface ...:
+File exists` 并丢弃该事件，映射就静默错位了（表现为 `can0` 和 `can3` 互换）。
+`can_lh/can_la/can_ra/can_rh` 指向的名字一开始是空的，改名不会冲突，插拔顺序
+怎么变都稳定。安装脚本会先把旧接口 down 掉再触发改名，并把新接口拉起到
+1 Mbps；如果它报 `is still the kernel name`，拔插一次适配器再跑一遍。
+
+`ensure_can_buses()` 的自动识别只在**同一侧**的接口内进行（左=`can_lh/can_la`，
+右=`can_rh/can_ra`），不会因为另一侧没插而跨侧回退。`teleop_piperx_left.py
+--side right` 默认使用 `can_rh/can_ra`。
 
 只读可视化监视（需要图形桌面）：
 
 ```bash
 uv run python tools/show_handle.py                 # 同时看左右示教器
-uv run python tools/show_handle.py --side right     # 只看右示教器 can3
+uv run python tools/show_handle.py --side right     # 只看右示教器 can_rh
 uv run python tools/show_handle.py --side right --once
 uv run python tools/can_dashboard.py
 uv run python tools/can_dashboard.py --smoke-test   # 只检查界面能否创建

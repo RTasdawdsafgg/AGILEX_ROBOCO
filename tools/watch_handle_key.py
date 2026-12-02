@@ -21,7 +21,7 @@ CLICK_NAMES = {1: "single", 2: "double", 3: "long"}
 
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--can", default="can0")
+    p.add_argument("--can", default="can_lh")
     p.add_argument("--side", default="right", choices=("left", "right"))
     p.add_argument("--seconds", type=float, default=90.0)
     p.add_argument("--toggles", type=int, default=2)

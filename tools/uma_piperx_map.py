@@ -352,7 +352,7 @@ def render(snapshot):
 # ------------------------------------------------------------------- 主程序
 def main():
     ap = argparse.ArgumentParser(description="UMA 3+3 -> Piper X 关节角映射测试")
-    ap.add_argument("channel", nargs="?", default="can0", help="CAN 接口，默认 can0")
+    ap.add_argument("channel", nargs="?", default="can_lh", help="CAN 接口，默认 can_lh")
     ap.add_argument("--reverse", action="store_true", help="反转 J2/J3 编码器方向（UMA_Control 右路默认值）")
     ap.add_argument("--rate", type=float, default=2.0, help="显示刷新率 Hz，默认 2")
     ap.add_argument("--home", type=str, default=None,

@@ -6,10 +6,10 @@ It never enables, moves, resets or calibrates the arm.
 
 Run from the repository root:
 
-    .venv/bin/python tools/check_piperx_zero.py                 # live, can1
+    .venv/bin/python tools/check_piperx_zero.py                 # live, can_la
     .venv/bin/python tools/check_piperx_zero.py --tol 0.2
     .venv/bin/python tools/check_piperx_zero.py --once          # snapshot, exit code
-    .venv/bin/python tools/check_piperx_zero.py --can can1 --robot piper_x
+    .venv/bin/python tools/check_piperx_zero.py --can can_la --robot piper_x
 
 Exit code with --once: 0 = all joints within tolerance, 1 = not at zero,
 2 = no data. Interactive mode refreshes in place and never scrolls.
@@ -282,7 +282,7 @@ def parse_args():
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    p.add_argument("--can", default="can1", help="SocketCAN interface (default: can1)")
+    p.add_argument("--can", default="can_la", help="SocketCAN interface (default: can_la)")
     p.add_argument("--robot", default="piper_x", choices=("piper_x", "piper"),
                    help="arm model (default: piper_x)")
     p.add_argument("--tol", type=float, default=0.5,

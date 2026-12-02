@@ -20,16 +20,16 @@ UMA 示教器 → Piper X 遥操作（会驱动真机）
 
 启动前检查（原生 CAN 环境）：
   - 接口没 UP、波特率不是 1 Mbit/s → 直接拒绝启动，并打印修复命令
-  - can0/can1 由内核按 USB 插入顺序分配，插拔顺序变了就会对调；
+  - can_lh/can_la 由 udev 规则按 USB 序列号固定，插拔顺序不影响；
     脚本监听报文 ID 判定主臂/从臂，接反时自动对调（--no-autodetect 可关闭）
 
 用法（Ubuntu 24.04 原生）：
     source .venv/bin/activate                                       # 系统 Python 受 PEP 668 管理
-    python3 teleop_piperx.py --master can0 --slave can1 --dry-run   # 先空跑
-    python3 teleop_piperx.py --master can0 --slave can1             # 真机运行
+    python3 teleop_piperx.py --master can_lh --slave can_la --dry-run   # 先空跑
+    python3 teleop_piperx.py --master can_lh --slave can_la             # 真机运行
 
   接口每次开机/拔插后都要重新配置（未做系统级持久化时）：
-    sudo ip link set can0 down && sudo ip link set can0 type can bitrate 1000000 && sudo ip link set can0 up
+    sudo ip link set can_lh down && sudo ip link set can_lh type can bitrate 1000000 && sudo ip link set can_lh up
 
   SDK 默认按项目相对位置定位（<根>/SDK），也可用环境变量覆盖：
     PIAGXARM_PATH=... UMA_SDK_PY_PATH=... python3 teleop_piperx.py ...
@@ -246,7 +246,7 @@ def can_fix_hint(iface, bitrate=CAN_BITRATE):
             f"sudo ip link set dev {iface} up")
 
 
-# 示教器与 Piper X 的特征报文 ID，用于判定 can0/can1 各自接的是谁
+# 示教器与 Piper X 的特征报文 ID，用于判定 can_lh/can_la 各自接的是谁
 UMA_IDS = (frozenset({0x188, 0x20A, 0x21A, 0x23A, 0x288, 0x488})
            | frozenset(range(0x110, 0x117)) | frozenset(range(0x200, 0x207)))
 PIPER_IDS = frozenset({0x2A5, 0x2A6, 0x2A7})
@@ -543,10 +543,10 @@ class Slave:
 
 def main():
     ap = argparse.ArgumentParser(description="UMA → Piper X 遥操作（驱动真机）")
-    ap.add_argument("--master", default="can0",
-                    help="示教器 CAN，默认 can0（can0/can1 由插入顺序分配，会自动核对）")
-    ap.add_argument("--slave", default="can1",
-                    help="从臂 CAN，默认 can1（can0/can1 由插入顺序分配，会自动核对）")
+    ap.add_argument("--master", default="can_lh",
+                    help="示教器 CAN，默认 can_lh（由 udev 按 USB 序列号固定）")
+    ap.add_argument("--slave", default="can_la",
+                    help="从臂 CAN，默认 can_la（由 udev 按 USB 序列号固定）")
     ap.add_argument("--firmware", default="default", help="piper_x 固件 profile")
     ap.add_argument("--bitrate", type=int, default=CAN_BITRATE,
                     help="CAN 波特率，默认 1000000")
@@ -1116,7 +1116,7 @@ def main():
                 print(f"   rx={cs.get('rx_packets', -1)} tx={cs.get('tx_packets', -1)} "
                       f"rx_err={cs.get('rx_errors', -1)} tx_err={cs.get('tx_errors', -1)}")
                 print(f"   SDK      : is_ok={slave_ok} comm_error={comm_err!r}")
-                print("   建议：运行 python3 can_identify.py 看 can1 是否还有报文；"
+                print("   建议：运行 python3 can_identify.py 看 can_la 是否还有报文；"
                       "若 rx 不再增长，说明从臂侧已停发。")
             if now - hz_t > 0.5:
                 master_hz = ((cnt - hz_cnt_prev) % 10000) / (now - hz_t)

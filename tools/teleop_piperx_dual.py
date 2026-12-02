@@ -3,8 +3,8 @@
 
 两侧固定映射（由 tools/udev/80-agilex-can.rules 按 USB 序列号绑定）：
 
-    左侧：示教器 can0 -> 机械臂 can1
-    右侧：示教器 can3 -> 机械臂 can2
+    左侧：示教器 can_lh -> 机械臂 can_la
+    右侧：示教器 can_rh -> 机械臂 can_ra
 
 功能：
 * 同时打开两侧示教器和机械臂；如果 CAN 接口的 USB 序列号与 udev 规则

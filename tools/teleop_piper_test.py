@@ -20,15 +20,15 @@ Safe defaults:
   * --execute     -> real arm, commands are sent (explicit opt-in)
   * --execute speed is hard-capped at 10%; higher values are rejected
 
-For the fixed Piper X runner (handle can0 -> arm can1, 10% speed), use
+For the fixed Piper X runner (handle can_lh -> arm can_la, 10% speed), use
 tools/teleop_piperx.py.
 
 Run from the repository root:
 
     .venv/bin/python tools/teleop_piper_test.py                 # sim, piper_x
     .venv/bin/python tools/teleop_piper_test.py --robot piper   # plain Piper
-    .venv/bin/python tools/teleop_piper_test.py --arm-can can1  # dry run
-    .venv/bin/python tools/teleop_piper_test.py --arm-can can1 --execute
+    .venv/bin/python tools/teleop_piper_test.py --arm-can can_la  # dry run
+    .venv/bin/python tools/teleop_piper_test.py --arm-can can_la --execute
     .venv/bin/python tools/teleop_piper_test.py --once          # one snapshot
     .venv/bin/python tools/teleop_piper_test.py --self-test
 
@@ -649,7 +649,7 @@ def parse_args():
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    p.add_argument("--handle-can", default="can0")
+    p.add_argument("--handle-can", default="can_lh")
     p.add_argument("--robot", default="piper_x", choices=ROBOT_MODELS,
                    help="follower model (default: piper_x, same as UMA_mapping)")
     p.add_argument("--arm-can", default=None,

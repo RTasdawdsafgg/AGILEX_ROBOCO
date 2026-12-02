@@ -4,8 +4,8 @@
 Read-only: sends no reset or motion command.
 
 Usage (run from the repository root):
-    .venv/bin/python tools/read_handle_joints.py --can can0
-    .venv/bin/python tools/read_handle_joints.py --can can0 --hz 20
+    .venv/bin/python tools/read_handle_joints.py --can can_lh
+    .venv/bin/python tools/read_handle_joints.py --can can_lh --hz 20
 """
 
 import argparse
@@ -18,7 +18,7 @@ from uma_sdk import UmaBase
 
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--can", default="can0", help="SocketCAN interface (default: can0)")
+    p.add_argument("--can", default="can_lh", help="SocketCAN interface (default: can_lh)")
     p.add_argument("--hz", type=float, default=10.0, help="print rate in Hz (default: 10)")
     p.add_argument("--timeout", type=float, default=5.0,
                    help="seconds to wait for the first encoder frame (default: 5)")

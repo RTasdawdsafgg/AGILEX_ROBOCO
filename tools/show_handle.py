@@ -6,14 +6,14 @@ Read-only: sends no reset, motor or light command.
 Run from the repository root:
 
     .venv/bin/python tools/show_handle.py                      # both handles
-    .venv/bin/python tools/show_handle.py --side left          # can0 only
-    .venv/bin/python tools/show_handle.py --side right         # can3 only
-    .venv/bin/python tools/show_handle.py --can can0 --hz 20   # explicit bus
+    .venv/bin/python tools/show_handle.py --side left          # can_lh only
+    .venv/bin/python tools/show_handle.py --side right         # can_rh only
+    .venv/bin/python tools/show_handle.py --can can_lh --hz 20   # explicit bus
     .venv/bin/python tools/show_handle.py --simulate           # no hardware
     .venv/bin/python tools/show_handle.py --side right --once  # one snapshot
 
-``--side`` resolves to the repository's CAN convention (can0 = left handle,
-can3 = right handle) and verifies the USB serial against the udev rules before
+``--side`` resolves to the repository's CAN convention (can_lh = left handle,
+can_rh = right handle) and verifies the USB serial against the udev rules before
 reading, so "right" cannot silently open the left handle.
 
 The display redraws in place on the terminal's alternate screen, so it never
@@ -41,7 +41,7 @@ YELLOW = "\x1b[33m"
 CLICK_NAMES = {0: "-", 1: "click", 2: "double", 3: "long"}
 
 # Same convention as piper_common.CAN_PAIRS / tools/udev/80-agilex-can.rules.
-HANDLE_IFACES = {"left": "can0", "right": "can3"}
+HANDLE_IFACES = {"left": "can_lh", "right": "can_rh"}
 SIDE_LABELS = {"left": "左", "right": "右"}
 ENC_IDX = (1, 2, 3)  # E1..E3 are the three knobs
 
@@ -329,14 +329,14 @@ def parse_args() -> argparse.Namespace:
         "--side",
         default="both",
         choices=("left", "right", "both"),
-        help="which teaching handle to read (left=can0, right=can3, "
+        help="which teaching handle to read (left=can_lh, right=can_rh, "
              "both=display both; default: both)",
     )
     parser.add_argument(
         "--can",
         default=None,
         help="explicit SocketCAN interface; overrides --side "
-             "(e.g. can0, can3)",
+             "(e.g. can_lh, can_rh)",
     )
     parser.add_argument("--hz", type=float, default=10.0, help="redraw rate (default: 10)")
     parser.add_argument("--timeout", type=float, default=10.0,

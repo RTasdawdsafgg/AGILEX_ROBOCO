@@ -2,8 +2,8 @@
 """UMA 双手柄 -> 双 Piper X 遥操作（会驱动真机）。
 
 CAN 约定（均可用参数覆盖）：
-    can0 = 左示教器，can3 = 右示教器
-    can1 = 左机械臂，can2 = 右机械臂
+    can_lh = 左示教器，can_rh = 右示教器
+    can_la = 左机械臂，can_ra = 右机械臂
 
 映射（直接关节增量，不做 IK）：
     E1/E2/E3 的增量      -> J1/J2/J3
@@ -122,10 +122,10 @@ def parse_args(argv=None):
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    p.add_argument("--left-handle", default="can0", help="左示教器 CAN，默认 can0")
-    p.add_argument("--right-handle", default="can3", help="右示教器 CAN，默认 can3")
-    p.add_argument("--left-arm", default="can1", help="左机械臂 CAN，默认 can1")
-    p.add_argument("--right-arm", default="can2", help="右机械臂 CAN，默认 can2")
+    p.add_argument("--left-handle", default="can_lh", help="左示教器 CAN，默认 can_lh")
+    p.add_argument("--right-handle", default="can_rh", help="右示教器 CAN，默认 can_rh")
+    p.add_argument("--left-arm", default="can_la", help="左机械臂 CAN，默认 can_la")
+    p.add_argument("--right-arm", default="can_ra", help="右机械臂 CAN，默认 can_ra")
     p.add_argument("--robot", default="piper_x", choices=("piper_x", "piper"))
     p.add_argument("--bitrate", type=int, default=1_000_000, help="CAN 波特率")
     p.add_argument("--speed", type=int, default=SPEED_CAP,
@@ -299,7 +299,22 @@ def read_status(robot):
         return None
 
 
-def precheck_state(robot, q, lo, hi):
+# A disabled Piper X sags a couple of degrees past the preset J2/J3 limits
+# (J2 >= 0, J3 <= 0). The startup homing pulls it back inside, so a small
+# excursion is only a warning; a large one is still a hard fault.
+LIMIT_TOLERANCE_DEG = 5.0
+
+
+def limit_excess(q, lo, hi):
+    """Yield (joint_index, degrees outside the limit) for out-of-range joints."""
+    for i, value in enumerate(q):
+        if value < lo[i]:
+            yield i, math.degrees(value - lo[i])
+        elif value > hi[i]:
+            yield i, math.degrees(value - hi[i])
+
+
+def precheck_state(robot, q, lo, hi, limit_tolerance_deg: float = 0.0):
     hard = []
     st = read_status(robot)
     if st is not None:
@@ -309,9 +324,9 @@ def precheck_state(robot, q, lo, hi):
         err = int(getattr(st, "err_code", 0) or 0)
         if err:
             hard.append(f"err_code=0x{err:04X}")
-    for i, value in enumerate(q):
-        if value < lo[i] - 1e-6 or value > hi[i] + 1e-6:
-            hard.append(f"J{i + 1}={math.degrees(value):+.3f} deg 超限")
+    for i, excess in limit_excess(q, lo, hi):
+        if abs(excess) > limit_tolerance_deg + 1e-9:
+            hard.append(f"J{i + 1}={math.degrees(q[i]):+.3f} deg 超限")
     return hard
 
 
@@ -534,7 +549,10 @@ class Side:
         if self.q is None:
             raise RuntimeError(f"{self.name} 机械臂无关节反馈")
 
-        hard = precheck_state(self.robot, self.q, self.lo, self.hi)
+        hard = precheck_state(
+            self.robot, self.q, self.lo, self.hi,
+            limit_tolerance_deg=LIMIT_TOLERANCE_DEG,
+        )
         if hard:
             raise RuntimeError(
                 f"{self.name} 机械臂预检失败: " + "; ".join(hard)
@@ -943,10 +961,18 @@ def main():
             robots.append(robot)
             q = read_arm_q(robot, 3.0)
             lo, hi = joint_limits(args.robot)
-            hard = precheck_state(robot, q, lo, hi)
+            hard = precheck_state(
+                robot, q, lo, hi, limit_tolerance_deg=LIMIT_TOLERANCE_DEG
+            )
             if hard:
                 raise RuntimeError(
                     f"{name} 机械臂预检失败: " + "; ".join(hard)
+                )
+            for i, excess in limit_excess(q, lo, hi):
+                print(
+                    f"  注意：{name} J{i + 1} 在软件限位外 {excess:+.2f}°"
+                    "（未使能时下沉/编码器偏置），回零会拉回",
+                    flush=True,
                 )
 
             side = Side(

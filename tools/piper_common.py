@@ -34,8 +34,8 @@ ARM_IDS = (
 # confined to a side, so a left-side entry point can never drive the right arm
 # (or vice versa) just because the other side is the only one plugged in.
 CAN_PAIRS = {
-    "left": ("can0", "can1"),
-    "right": ("can3", "can2"),
+    "left": ("can_lh", "can_la"),
+    "right": ("can_rh", "can_ra"),
 }
 
 UDEV_RULES = Path(__file__).resolve().parent / "udev" / "80-agilex-can.rules"
@@ -102,8 +102,8 @@ def verify_bus_identities(names, rules_path: Path = UDEV_RULES) -> None:
         raise RuntimeError(
             "CAN 接口身份不匹配（"
             + "；".join(problems)
-            + "）。请执行 `sudo tools/install_can_udev.sh` 安装/刷新 udev "
-            "规则，然后重新插拔适配器。"
+            + "）。请执行 `sudo tools/install_can_udev.sh` 重新加载 udev "
+            "规则并改名，然后重试。"
         )
 
 
@@ -239,8 +239,8 @@ def _sniff_ids(iface: str, duration: float = 0.6):
 
 
 def ensure_can_buses(
-    handle_hint: str = "can0",
-    arm_hint: str = "can1",
+    handle_hint: str = "can_lh",
+    arm_hint: str = "can_la",
     bitrate: int = 1_000_000,
     auto_detect: bool = True,
     sniff_seconds: float = 0.6,
@@ -262,14 +262,35 @@ def ensure_can_buses(
     if not ifaces:
         raise RuntimeError("没有找到任何 CAN 接口（/sys/class/net/can*）")
 
+    # Migration guard: before the udev rules are installed (or when a rename
+    # failed) our adapters still carry the kernel names can0..can3, and saying
+    # "handle not found" would hide the real cause. Only adapters whose serial
+    # is in the rules count, so an unrelated canN device is not mistaken for a
+    # failed rename.
+    if handle_hint not in ifaces or arm_hint not in ifaces:
+        known_serials = set(_udev_serial_map().values())
+        legacy = sorted(
+            iface for iface in ifaces
+            if re.fullmatch(r"can\d+", iface)
+            and (_iface_serial(iface) or "").upper() in known_serials
+        )
+        if legacy:
+            raise RuntimeError(
+                f"找不到 {handle_hint}/{arm_hint}，当前接口仍是旧内核名 "
+                f"{', '.join(legacy)}。请执行 `sudo tools/install_can_udev.sh`，"
+                "把接口固定为 can_lh/can_la/can_ra/can_rh 后重试。"
+            )
+
     scope = next(
         (set(pair) for pair in CAN_PAIRS.values()
          if handle_hint in pair or arm_hint in pair),
         {handle_hint, arm_hint},
     )
 
+    # Only touch the buses of this side: an unrelated adapter must not be
+    # brought up or reconfigured just because it is called canN.
     for iface in ifaces:
-        if not _iface_up(iface):
+        if iface in scope and not _iface_up(iface):
             print(f"[can] {iface} 处于 DOWN，正在以 {bitrate} bps 拉起", flush=True)
             _bring_up(iface, bitrate)
 
@@ -277,14 +298,18 @@ def ensure_can_buses(
     for iface in ifaces:
         up = _iface_up(iface)
         rate = _iface_bitrate(iface)
-        ids = _sniff_ids(iface, sniff_seconds) if up else set()
+        if iface in scope:
+            ids = _sniff_ids(iface, sniff_seconds) if up else set()
+            id_text = (
+                "none"
+                if not ids
+                else ", ".join(f"0x{i:03X}" for i in sorted(ids)[:6])
+                + ("..." if len(ids) > 6 else "")
+            )
+        else:
+            ids = set()
+            id_text = "非本侧，未监听"
         scan.append((iface, up, rate, ids))
-        id_text = (
-            "none"
-            if not ids
-            else ", ".join(f"0x{i:03X}" for i in sorted(ids)[:6])
-            + ("..." if len(ids) > 6 else "")
-        )
         serial = _iface_serial(iface) if up else None
         print(
             f"[can] {iface}: {'UP' if up else 'DOWN'} "
