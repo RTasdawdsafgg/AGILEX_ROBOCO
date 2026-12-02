@@ -1,122 +1,114 @@
 #!/usr/bin/env python3
-"""
-UMA 示教器 → Piper X 遥操作（会驱动真机）
+"""UMA 双手柄 -> 双 Piper X 遥操作（会驱动真机）。
+
+CAN 约定（均可用参数覆盖）：
+    can0 = 左示教器，can3 = 右示教器
+    can1 = 左机械臂，can2 = 右机械臂
+
+映射（直接关节增量，不做 IK）：
+    E1/E2/E3 的增量      -> J1/J2/J3
+    IMU 相对姿态的增量   -> J4/J5/J6
+    左右手柄/机械臂方向不同，符号默认值见 --left-enc-signs 等参数。
 
 流程：
-  1. 设置速度百分比（默认 10%，严格限速）
-  2. 使能从臂
-  3. 软件插值，缓慢把从臂送回零位
-  4. 以零位为锚点，把主臂动作同步到从臂
-  5. Ctrl-C 退出时只停止发送，**不使能撤销**
+    1. 按报文 ID 核对 4 条 CAN 的角色（只收不发）
+    2. 连接两个示教器和两条机械臂，读取固件与当前关节角
+    3. 打印检查清单，输入 go 确认
+    4. 两侧同时使能、以 10% 速度缓慢回零
+    5. 以回零位为锚点进入跟随
 
-安全设计：
-  - 速度双保险：set_speed_percent(10) + 软件逐周期限幅（对 js 模式，后者才是真实保证）
-  - 主臂数据超时 → 保持当前指令不动
-  - 目标超出关节限位 → 夹紧；超出工作空间 → 保持当前指令
-  - 启动前必须手动确认（--yes 可跳过）
+安全行为：
+    - 速度硬上限 10%（set_speed_percent + 软件逐周期限幅）
+    - 双击该侧内键 = 停止并使能该侧电机；再双击 = 使能并以当前姿态重新锚定（不重复回零）
+    - ESC / Ctrl-C 退出时只停止发送，保持使能并停在最后姿态
+    - 任一侧机械臂反馈丢失 / move_js 失败 / 使能失败 -> 两侧一起停止并失能
 
-用法（WSL）：
-    python3 teleop_piperx.py --master can0 --slave can1 --dry-run   # 先空跑
-    python3 teleop_piperx.py --master can0 --slave can1             # 真机运行
+运行：
+    uv run python tools/teleop_piperx.py            # 真机，需输入 go
+    uv run python tools/teleop_piperx.py --dry-run  # 只计算和显示，不使能、不发送
 """
 
 from __future__ import annotations
 
 import argparse
-import csv
+import glob
 import math
 import os
+import select
+import shutil
 import signal
-import subprocess
 import sys
+import termios
 import time
+import tty
 
 import numpy as np
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-REPO_ROOT = os.path.dirname(HERE)
-sys.path.insert(0, HERE)
+from pyAgxArm.api.constants import ROBOT_JOINT_LIMIT_PRESET
+from uma_sdk import UmaBase
 
-# 官方包：优先用 3rdparty submodule 内的源码；未初始化时回退到 venv 安装。
-AGX_PATH = os.path.join(REPO_ROOT, "3rdparty", "pyAgxArm")
-UMA_PATH = os.path.join(REPO_ROOT, "3rdparty", "UMA_SDK", "python")
-
-from uma_piperx_map import (  # noqa: E402
-    ENC_IDX,
-    WS_MAX,
-    WS_MIN,
-    DEFAULT_ANCHOR_Q,
-    Q_HI,
-    Q_LO,
-    fk,
-    handle_position,
-    quat_to_rot,
-    rot_to_rpy,
-    direct_joints,
-    solve_ik,
-    track_encoders,
-    unwrap_step,
-    wrist_rotation_anchor,
+# 复用仓库里已有的连接/按键/显示辅助，不重复造轮子。
+# _iface_* / _sniff_ids 是 piper_common 内部的 CAN 辅助，这里直接复用以支持 4 条总线。
+from piper_common import (
+    ARM_IDS,
+    UMA_IDS,
+    KeyMonitor,
+    _bring_up,
+    _iface_bitrate,
+    _iface_up,
+    _sniff_ids,
+    open_piper,
+    read_arm_q,
+    read_arm_q_or_none,
 )
+from show_handle import Screen, mmss, paint
+from uma_piperx_map import quat_to_rot, rot_to_rpy
 
-RESET = "\033[H"
-CLEAR = "\033[2J\033[H"
+SPEED_CAP = 10
+ENC_IDX = (1, 2, 3)
+DOUBLE_CLICK = 2
+INNER_KEY = {"left": 0x02, "right": 0x01}
+GREEN = "\x1b[32m"
+RED = "\x1b[31m"
+YELLOW = "\x1b[33m"
+DIM = "\x1b[2m"
 
-
-def fmt_q(q):
-    return " ".join(f"{math.degrees(v):+7.2f}" for v in q)
-
-
-def flat_err(err):
-    """把多行的 err_status 压成单行：只保留为 True 的故障项。"""
-    if err is None:
-        return ""
-    text = str(err)
-    bad = []
-    for line in text.splitlines():
-        line = line.strip()
-        if line.endswith("True"):
-            bad.append(line.split(":")[0].strip())
-    return "|".join(bad) if bad else "none"
-
-
-def can_stats(iface):
-    """读取 CAN 接口统计与控制器状态，用于定位卡死/bus-off。"""
-    st = {}
-    base = f"/sys/class/net/{iface}/statistics"
-    for k in ("rx_packets", "tx_packets", "rx_errors", "tx_errors",
-              "rx_dropped", "tx_dropped"):
-        try:
-            with open(f"{base}/{k}") as f:
-                st[k] = int(f.read().strip())
-        except (OSError, ValueError):
-            st[k] = -1
-    st["state"] = "?"
-    try:
-        with open(f"/sys/class/net/{iface}/operstate") as f:
-            st["state"] = f.read().strip().upper()
-    except OSError:
-        pass
-    st["can"] = "?"
-    try:
-        out = subprocess.run(["ip", "-details", "link", "show", iface],
-                             capture_output=True, text=True, timeout=2).stdout
-        for token in ("BUS-OFF", "ERROR-PASSIVE", "ERROR-WARNING", "ERROR-ACTIVE"):
-            if token in out:
-                st["can"] = token
-                break
-    except Exception:
-        pass
-    return st
+ARM_STATUS = {
+    0x00: "NORMAL",
+    0x01: "EMERGENCY_STOP",
+    0x02: "NO_SOLUTION",
+    0x03: "SINGULAR",
+    0x04: "TARGET_LIMIT",
+    0x05: "JOINT_COMM_ERR",
+    0x06: "BRAKE_NOT_RELEASED",
+    0x07: "COLLISION",
+    0x08: "OVERSPEED_TEACH",
+    0x09: "JOINT_STATUS_ERR",
+    0x0A: "OTHER_ERR",
+    0x0B: "TEACH_RECORD",
+    0x0C: "TEACH_EXEC",
+    0x0D: "TEACH_PAUSE",
+    0x0E: "MAIN_NTC_OVER_TEMP",
+    0x0F: "RESISTOR_NTC_OVER_TEMP",
+    0xFF: "UNKNOWN",
+}
 
 
+# --------------------------------------------------------------------------- #
+# CLI
+# --------------------------------------------------------------------------- #
 def _join_negative_values(argv):
-    """把 `--signs -1,1,-1` 改成 `--signs=-1,1,-1`，否则 argparse 会当成选项。"""
+    """把 `--left-enc-signs -1,1,-1` 改成 `--left-enc-signs=-1,1,-1`。"""
+    flags = {
+        "--left-enc-signs",
+        "--right-enc-signs",
+        "--left-imu-signs",
+        "--right-imu-signs",
+    }
     out = []
     i = 0
     while i < len(argv):
-        if argv[i] in ("--signs", "--home-pose") and i + 1 < len(argv) \
-                and argv[i + 1].startswith("-"):
+        if argv[i] in flags and i + 1 < len(argv) and argv[i + 1].startswith("-"):
             out.append(f"{argv[i]}={argv[i + 1]}")
             i += 2
         else:
@@ -125,612 +117,1030 @@ def _join_negative_values(argv):
     return out
 
 
-def render(s):
-    L = []
-    tag = {"HOMING": "回零中", "TELEOP": "跟随中", "DRY": "空跑（不发指令）",
-           "WAIT": "等待", "HOLD": "保持"}.get(s["phase"], s["phase"])
-    L.append(f"┌─ UMA → Piper X 遥操作   状态: {tag} ─────────────────────────┐")
-    L.append(f"│ 限速 {s['speed']}%  软件限幅 {s['max_vel']:.2f} rad/s  "
-             f"指令频率 {s['rate']:.0f} Hz            │")
-    L.append("├─ 从臂 ───────────────────────────────────────────────────────┤")
-    L.append(f"│   反馈 J1..J6 {fmt_q(s['actual'])} (deg) │")
-    L.append(f"│   指令 J1..J6 {fmt_q(s['cmd'])} (deg) │")
-    if s.get("direct"):
-        tail = "J4..J6←IMU" if s.get("direct_wrist") else "J4..J6 保持"
-        L.append(f"│   直接映射 J1←ΔEnc2 J2←ΔEnc3 J3←ΔEnc4 {tail:<14}│")
-    else:
-        L.append(f"│   IK 残差 {s['ep'] * 1000:6.2f} mm / {s['er'] * 180 / math.pi:6.2f}°  "
-                 f"反馈 {s['slave_hz']:5.1f} Hz                        │")
-    L.append(f"│   实际控制频率 {s['ctrl_hz']:5.1f} Hz（目标 {s['rate']:.0f} Hz）"
-             + " " * 18 + "│")
-    L.append("├─ 主臂 ───────────────────────────────────────────────────────┤")
-    if s.get("raw") is not None:
-        r = s["raw"]
-        n = s.get("counts") or [0, 0, 0]
-        L.append(f"│   原始 Enc2 {r[0]:8.2f}°(n={n[0]}) Enc3 {r[1]:7.2f}°(n={n[1]}) "
-                 f"Enc4 {r[2]:7.2f}°(n={n[2]}) │")
-    L.append(f"│   编码器增量 ΔEnc2 {s['enc'][0]:+8.2f}° ΔEnc3 {s['enc'][1]:+8.2f}° "
-             f"ΔEnc4 {s['enc'][2]:+8.2f}° │")
-    L.append(f"│   位移 |Δp| {s['dpmag'] * 1000:6.1f} mm   姿态差 {s['drot']:6.1f}°  "
-             f"数据 {s['master_hz']:5.1f} Hz                     │")
-    flags = []
-    if s.get("slave_dead"):
-        flags.append("★从臂无反馈→停止发送")
-    if not s["in_ws"]:
-        flags.append("超工作空间→保持")
-    if s["stale"]:
-        flags.append("主臂数据超时→保持")
-    if not s["ik_ok"]:
-        flags.append("IK 未收敛")
-    L.append(f"│   {'  '.join(flags) if flags else '正常'}".ljust(63) + "│")
-    L.append("├──────────────────────────────────────────────────────────────┤")
-    L.append(f"│ 运行 {s['uptime']:6.1f} s      Ctrl-C 停止（不失能）                       │")
-    L.append("└──────────────────────────────────────────────────────────────┘")
-    return "\n".join(L)
+def parse_args(argv=None):
+    argv = _join_negative_values(sys.argv[1:] if argv is None else argv)
+    p = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    p.add_argument("--left-handle", default="can0", help="左示教器 CAN，默认 can0")
+    p.add_argument("--right-handle", default="can3", help="右示教器 CAN，默认 can3")
+    p.add_argument("--left-arm", default="can1", help="左机械臂 CAN，默认 can1")
+    p.add_argument("--right-arm", default="can2", help="右机械臂 CAN，默认 can2")
+    p.add_argument("--robot", default="piper_x", choices=("piper_x", "piper"))
+    p.add_argument("--bitrate", type=int, default=1_000_000, help="CAN 波特率")
+    p.add_argument("--speed", type=int, default=SPEED_CAP,
+                   help=f"速度百分比，默认且上限 {SPEED_CAP}")
+    p.add_argument("--hz", type=float, default=50.0, help="控制频率 Hz，默认 50")
+
+    p.add_argument("--left-enc-signs", default="-1,1,-1",
+                   help="左 E1,E2,E3 -> J1,J2,J3 符号，默认 -1,1,-1")
+    p.add_argument("--right-enc-signs", default="-1,-1,1",
+                   help="右 E1,E2,E3 -> J1,J2,J3 符号，默认 -1,-1,1")
+    p.add_argument("--left-imu-signs", default="-1,-1,1",
+                   help="左 IMU r,p,y -> J4,J5,J6 符号，默认 -1,-1,1")
+    p.add_argument("--right-imu-signs", default="-1,-1,1",
+                   help="右 IMU r,p,y -> J4,J5,J6 符号，默认 -1,-1,1")
+
+    p.add_argument("--max-step", type=float, default=0.02,
+                   help="每周期最大关节增量 rad，默认 0.02")
+    p.add_argument("--max-follow", type=float, default=0.3,
+                   help="指令与反馈最大偏差 rad，默认 0.3")
+    p.add_argument("--smooth-tau", type=float, default=0.12,
+                   help="编码器 EMA 时间常数 s，默认 0.12")
+    p.add_argument("--deadband", type=float, default=0.05,
+                   help="编码器死区 度，默认 0.05")
+    p.add_argument("--imu-tau", type=float, default=0.08,
+                   help="IMU EMA 时间常数 s，默认 0.08")
+    p.add_argument("--imu-deadband", type=float, default=0.2,
+                   help="IMU 死区 度，默认 0.2")
+
+    p.add_argument("--no-home", action="store_true", help="跳过启动回零")
+    p.add_argument("--home-vel", type=float, default=0.2,
+                   help="回零速度 rad/s，默认 0.2")
+    p.add_argument("--home-tol-deg", type=float, default=0.5,
+                   help="回零到位阈值 度，默认 0.5")
+    p.add_argument("--home-timeout", type=float, default=120.0,
+                   help="回零超时 s，默认 120")
+
+    p.add_argument("--no-gripper", action="store_true", help="不初始化、不控制夹爪")
+    p.add_argument("--gripper-max", type=float, default=0.1,
+                   help="扳机松开时开口 m，默认 0.1")
+    p.add_argument("--gripper-min", type=float, default=0.0,
+                   help="扳机按到底时开口 m，默认 0")
+    p.add_argument("--gripper-force", type=float, default=1.0,
+                   help="夹持力 N，默认 1.0")
+    p.add_argument("--gripper-speed", type=float, default=0.5,
+                   help="夹爪软件限速 m/s，默认 0.5")
+    p.add_argument("--gripper-invert", action="store_true",
+                   help="反转扳机方向（按下=张开）")
+
+    p.add_argument("--double-window", type=float, default=0.45,
+                   help="两次单击在此时间内也算双击 s，默认 0.45")
+    p.add_argument("--dry-run", action="store_true",
+                   help="只计算和显示，不使能、不发送")
+    p.add_argument("--yes", action="store_true", help="跳过 go 确认")
+    p.add_argument("--disable-on-exit", action="store_true",
+                   help="正常退出时撤销使能（默认保持使能）")
+    p.add_argument("--no-color", action="store_true")
+    return p.parse_args(argv)
 
 
-class Slave:
-    def __init__(self, channel, firmware, speed):
-        if os.path.isdir(AGX_PATH) and AGX_PATH not in sys.path:
-            sys.path.insert(0, AGX_PATH)
-        from pyAgxArm import create_agx_arm_config, AgxArmFactory, ArmModel
+def parse_signs(text, label):
+    try:
+        values = tuple(float(v) for v in text.split(","))
+    except ValueError:
+        raise SystemExit(f"[!] {label} 需要 3 个逗号分隔的数")
+    if len(values) != 3 or any(v not in (-1.0, 0.0, 1.0) for v in values):
+        raise SystemExit(f"[!] {label} 只能取 -1/0/1，例如 -1,1,-1")
+    return values
 
-        cfg = create_agx_arm_config(
-            robot=ArmModel.PIPER_X,
-            firmeware_version=firmware,
-            interface="socketcan",
-            channel=channel,
-            log_level="WARNING",
-        )
-        self.robot = AgxArmFactory.create_arm(cfg)
-        self.robot.connect()
-        self.speed = speed
 
-    def wait_joints(self, timeout=3.0):
-        end = time.monotonic() + timeout
-        while time.monotonic() < end:
-            ja = self.robot.get_joint_angles()
-            if ja is not None:
-                return np.array(ja.msg, dtype=float)
-            time.sleep(0.02)
+# --------------------------------------------------------------------------- #
+# 小工具
+# --------------------------------------------------------------------------- #
+def clamp(value, low, high):
+    return max(low, min(high, value))
+
+
+def wrap_to_pi(value):
+    return (value + math.pi) % (2.0 * math.pi) - math.pi
+
+
+def handle_enc_ready(state):
+    return all(state.mt_sensor_get[i] > 0 for i in ENC_IDX)
+
+
+def handle_imu_ready(state):
+    o = state.imu_orientation_state
+    norm = math.sqrt(o.w * o.w + o.x * o.x + o.y * o.y + o.z * o.z)
+    return state.imu_orientation_get > 0 and norm > 0.1
+
+
+def handle_ready(state):
+    return handle_enc_ready(state) and handle_imu_ready(state)
+
+
+def handle_e(state):
+    return [state.mt_sensor_states[i].angle_rad for i in ENC_IDX]
+
+
+def imu_rotation(state):
+    o = state.imu_orientation_state
+    return quat_to_rot(o.w, o.x, o.y, o.z)
+
+
+def relative_rpy(state, R_base):
+    return rot_to_rpy(R_base.T @ imu_rotation(state))
+
+
+def joint_limits(robot):
+    table = ROBOT_JOINT_LIMIT_PRESET[robot]
+    lo = [table[f"joint{i}"][0] for i in range(1, 7)]
+    hi = [table[f"joint{i}"][1] for i in range(1, 7)]
+    return lo, hi
+
+
+def fmt_q(q):
+    if q is None:
+        return "waiting"
+    return " ".join(f"{math.degrees(v):+7.2f}" for v in q)
+
+
+def fmt_deg(values):
+    return " ".join(f"{math.degrees(v):+7.2f}" for v in values)
+
+
+class AngleFilter:
+    """角度增量解包 + 死区 + EMA。编码器和 IMU 共用。"""
+
+    def __init__(self, tau, deadband_rad):
+        self.tau = max(0.0, float(tau))
+        self.deadband = max(0.0, float(deadband_rad))
+        self.prev_raw = None
+        self.unwrapped = None
+        self.filt = None
+        self.last_t = None
+
+    def reset(self, raws, now):
+        self.prev_raw = [float(v) for v in raws]
+        self.unwrapped = [0.0] * len(raws)
+        self.filt = [0.0] * len(raws)
+        self.last_t = float(now)
+
+    def update(self, raws, now):
+        if self.prev_raw is None:
+            self.reset(raws, now)
+            return list(self.filt)
+        dt = max(1e-4, min(0.1, float(now) - self.last_t))
+        self.last_t = float(now)
+        alpha = 1.0 - math.exp(-dt / self.tau) if self.tau > 0.0 else 1.0
+
+        out = []
+        for i, raw in enumerate(raws):
+            step = wrap_to_pi(float(raw) - self.prev_raw[i])
+            self.prev_raw[i] = float(raw)
+            self.unwrapped[i] += step
+            err = self.unwrapped[i] - self.filt[i]
+            if abs(err) < self.deadband:
+                err = 0.0
+            self.filt[i] += alpha * err
+            out.append(self.filt[i])
+        return out
+
+
+# --------------------------------------------------------------------------- #
+# 机械臂状态 / 使能
+# --------------------------------------------------------------------------- #
+def read_status(robot):
+    try:
+        st = robot.get_arm_status()
+        return st.msg if st is not None else None
+    except Exception:
         return None
 
-    def set_speed(self):
-        self.robot.set_speed_percent(int(self.speed))
 
-    def enable_wait(self, timeout=8.0):
-        end = time.monotonic() + timeout
-        while time.monotonic() < end:
-            try:
-                if self.robot.enable():
-                    return True
-            except Exception:
-                pass
-            time.sleep(0.05)
+def precheck_state(robot, q, lo, hi):
+    hard = []
+    st = read_status(robot)
+    if st is not None:
+        code = int(getattr(st, "arm_status", 0) or 0)
+        if code != 0:
+            hard.append(f"arm_status={ARM_STATUS.get(code, f'0x{code:02X}')}")
+        err = int(getattr(st, "err_code", 0) or 0)
+        if err:
+            hard.append(f"err_code=0x{err:04X}")
+    for i, value in enumerate(q):
+        if value < lo[i] - 1e-6 or value > hi[i] + 1e-6:
+            hard.append(f"J{i + 1}={math.degrees(value):+.3f} deg 超限")
+    return hard
+
+
+def enable_motors(robot, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            if robot.enable():
+                return True
+        except Exception:
+            pass
+        time.sleep(0.05)
+    try:
+        return all(robot.get_joints_enable_status_list())
+    except Exception:
         return False
 
-    def disable_wait(self, timeout=5.0):
-        """撤销使能并确认全部关节已失能。"""
-        end = time.monotonic() + timeout
-        while time.monotonic() < end:
-            try:
-                self.robot.disable()
-                lst = self.robot.get_joints_enable_status_list()
-                if lst is not None and not any(lst):
-                    return True, list(lst)
-            except Exception:
-                pass
-            time.sleep(0.1)
-        try:
-            lst = self.robot.get_joints_enable_status_list()
-        except Exception:
-            lst = None
-        return False, list(lst) if lst is not None else None
 
-    def enable_status(self):
+def disable_motors(robot, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
         try:
-            lst = self.robot.get_joints_enable_status_list()
-            return list(lst) if lst is not None else None
+            if robot.disable():
+                return True
+        except Exception:
+            pass
+        time.sleep(0.05)
+    try:
+        return not any(robot.get_joints_enable_status_list())
+    except Exception:
+        return False
+
+
+def emergency_stop(robot):
+    try:
+        robot.electronic_emergency_stop()
+    except Exception:
+        pass
+
+
+# --------------------------------------------------------------------------- #
+# CAN 角色核对（只收不发）
+# --------------------------------------------------------------------------- #
+def detect_buses(args):
+    ifaces = sorted(
+        path.rsplit("/", 1)[-1] for path in glob.glob("/sys/class/net/can*")
+    )
+    if not ifaces:
+        raise RuntimeError(
+            "没有找到 can* 接口。检查 USB-CAN 是否插好、驱动是否加载 "
+            "(sudo modprobe gs_usb)。"
+        )
+
+    for iface in ifaces:
+        if not _iface_up(iface):
+            print(f"[can] {iface} 未 UP，尝试以 {args.bitrate} bps 拉起 ...",
+                  flush=True)
+            _bring_up(iface, args.bitrate)
+
+    roles = {}
+    for iface in ifaces:
+        if not _iface_up(iface):
+            roles[iface] = "down"
+            print(f"[can] {iface}: DOWN", flush=True)
+            continue
+        ids = _sniff_ids(iface, 0.6)
+        uma = bool(ids & UMA_IDS)
+        arm = bool(ids & ARM_IDS)
+        if uma and arm:
+            roles[iface] = "both"
+        elif uma:
+            roles[iface] = "uma"
+        elif arm:
+            roles[iface] = "piper"
+        else:
+            roles[iface] = "unknown"
+        rate = _iface_bitrate(iface)
+        id_text = (
+            "none"
+            if not ids
+            else ", ".join(f"0x{i:03X}" for i in sorted(ids)[:6])
+            + ("..." if len(ids) > 6 else "")
+        )
+        print(f"[can] {iface}: {roles[iface]:<7} "
+              f"{rate if rate is not None else '?'} bps  ids={id_text}",
+              flush=True)
+        if rate is not None and rate != args.bitrate:
+            print(f"[can] 警告：{iface} 当前 {rate} bps，期望 {args.bitrate} bps；"
+                  "未自动修改。", flush=True)
+
+    expected = {
+        args.left_handle: "uma",
+        args.right_handle: "uma",
+        args.left_arm: "piper",
+        args.right_arm: "piper",
+    }
+    problems = []
+    for iface, want in expected.items():
+        if iface not in ifaces:
+            problems.append(f"{iface} 不存在")
+        elif roles.get(iface) != want:
+            problems.append(f"{iface} 期望 {want}，实际 {roles.get(iface)}")
+    if problems:
+        raise RuntimeError(
+            "CAN 角色与给定映射不一致：\n  " + "\n  ".join(problems)
+            + "\n请检查接线/上电，或用 --left-handle/--right-handle/"
+            "--left-arm/--right-arm 指定实际接口。"
+        )
+
+
+# --------------------------------------------------------------------------- #
+# 单侧状态
+# --------------------------------------------------------------------------- #
+class Side:
+    def __init__(self, name, args, handle_dev, handle_iface, robot, arm_iface,
+                 lo, hi):
+        self.name = name
+        self.args = args
+        self.handle = handle_dev
+        self.handle_iface = handle_iface
+        self.robot = robot
+        self.arm_iface = arm_iface
+        self.lo = lo
+        self.hi = hi
+
+        self.enc_signs = (
+            args.left_enc_signs if name == "left" else args.right_enc_signs
+        )
+        self.imu_signs = (
+            args.left_imu_signs if name == "left" else args.right_imu_signs
+        )
+        self.inner_key = INNER_KEY[name]
+        self.install = "LEFT" if name == "left" else "RIGHT"
+
+        self.effector = None
+        self.key_monitor = None
+
+        self.state = None
+        self.ready = False
+        self.stale = False
+        self.enc = None
+        self.last_sig = None
+        self.last_change = time.monotonic()
+
+        self.enc_filter = AngleFilter(
+            args.smooth_tau, math.radians(args.deadband)
+        )
+        self.imu_filter = AngleFilter(
+            args.imu_tau, math.radians(args.imu_deadband)
+        )
+        self.R_imu_base = None
+        self.d_enc = [0.0, 0.0, 0.0]
+        self.d_rpy = [0.0, 0.0, 0.0]
+        self.rpy = np.zeros(3)
+
+        self.q = None
+        self.q_cmd = None
+        self.q_anchor = None
+        self.target = None
+        self.following = False
+        self.motors_on = False
+        self.last_arm_rx = time.monotonic()
+        self.arm_dead = False
+
+        self.trigger = 0
+        self.grip_cmd = None
+        self.grip_sent = None
+        self.grip_t = 0.0
+        self.limit_flags = [False] * 6
+
+        self.warning = ""
+        self.gesture_msg = ""
+        self.pending_single = {}
+        self.seen_events = 0
+        self.last_event = None
+
+    # ---- 读取 -------------------------------------------------------------
+    def refresh_handle(self, now):
+        self.state = self.handle.get_uma_state()
+        self.ready = handle_ready(self.state)
+        self.enc = handle_e(self.state) if handle_enc_ready(self.state) else None
+        self.trigger = int(clamp(float(self.state.handle_state.trigger), 0, 100))
+        sig = (
+            tuple(self.state.mt_sensor_get[i] for i in ENC_IDX),
+            self.state.imu_orientation_get,
+        )
+        if sig != self.last_sig:
+            self.last_sig = sig
+            self.last_change = now
+        self.stale = (now - self.last_change) > 0.3
+
+    def read_arm(self, now):
+        q_now = read_arm_q_or_none(self.robot, 0.05)
+        if q_now is not None:
+            self.q = q_now
+            self.last_arm_rx = now
+        self.arm_dead = (now - self.last_arm_rx) > 0.5
+        return q_now is not None
+
+    def gripper_status(self):
+        if self.effector is None:
+            return None
+        try:
+            gs = self.effector.get_gripper_status()
+            if gs is None:
+                return None
+            return (
+                float(gs.msg.value),
+                float(gs.msg.force),
+                bool(gs.msg.foc_status.driver_enable_status),
+            )
         except Exception:
             return None
 
-    def send(self, q):
-        self.robot.move_js([float(v) for v in q])
+    # ---- 锚点 / 使能 -------------------------------------------------------
+    def start_follow(self):
+        q_now = read_arm_q_or_none(self.robot, 0.3)
+        if q_now is not None:
+            self.q = q_now
+        if self.q is None:
+            raise RuntimeError(f"{self.name} 机械臂无关节反馈")
 
-    def actual(self):
-        """返回 (关节角数组, 关节反馈频率)。频率取消息自带 hz，不用总帧率。"""
-        ja = self.robot.get_joint_angles()
-        if ja is None:
-            return None, 0.0
-        hz = getattr(ja, "hz", 0.0)
+        hard = precheck_state(self.robot, self.q, self.lo, self.hi)
+        if hard:
+            raise RuntimeError(
+                f"{self.name} 机械臂预检失败: " + "; ".join(hard)
+            )
+
+        state = self.handle.get_uma_state()
+        if not handle_ready(state):
+            self.gesture_msg = "使能失败：手柄数据缺失"
+            return
+
+        if not self.args.dry_run:
+            if not enable_motors(self.robot):
+                raise RuntimeError(f"{self.name} 使能失败")
+            self.robot.set_speed_percent(self.args.speed)
+            self.q = read_arm_q(self.robot)
+            state = self.handle.get_uma_state()
+
+        now = time.monotonic()
+        self.state = state
+        self.trigger = int(clamp(float(state.handle_state.trigger), 0, 100))
+        self.R_imu_base = imu_rotation(state)
+        self.enc_filter.reset(handle_e(state), now)
+        self.imu_filter.reset([0.0, 0.0, 0.0], now)
+        self.q_anchor = list(self.q)
+        self.q_cmd = list(self.q)
+        self.target = list(self.q)
+        self.d_enc = [0.0, 0.0, 0.0]
+        self.d_rpy = [0.0, 0.0, 0.0]
+        self.limit_flags = [False] * 6
+        self.following = True
+        self.motors_on = True
+        self.gesture_msg = ""
+
+    def stop_follow(self):
+        self.following = False
+        if not self.args.dry_run:
+            q_now = read_arm_q_or_none(self.robot, 0.2)
+            if q_now is not None:
+                self.q = q_now
+            try:
+                if self.q is not None:
+                    self.robot.move_js([float(v) for v in self.q])
+            except Exception:
+                pass
+            if disable_motors(self.robot):
+                self.motors_on = False
+                self.gesture_msg = ""
+            else:
+                self.gesture_msg = "失能未确认，电机可能仍在使能"
+        else:
+            self.motors_on = False
+            self.gesture_msg = ""
+
+    # ---- 按键 -------------------------------------------------------------
+    def process_keys(self, now):
+        while True:
+            event = self.key_monitor.get()
+            if event is None:
+                break
+            key_id, click_type = event
+            self.seen_events += 1
+            self.last_event = (key_id, click_type)
+
+            is_double = click_type == DOUBLE_CLICK
+            if click_type == 1:
+                prev = self.pending_single.get(key_id)
+                if prev is not None and (now - prev) <= self.args.double_window:
+                    is_double = True
+                    self.pending_single.pop(key_id, None)
+                else:
+                    self.pending_single[key_id] = now
+            elif click_type == DOUBLE_CLICK:
+                self.pending_single.pop(key_id, None)
+
+            if not is_double or key_id != self.inner_key:
+                continue
+
+            if self.following:
+                self.stop_follow()
+            else:
+                self.start_follow()
+
+    # ---- 映射 -------------------------------------------------------------
+    def update_mapping(self, now):
+        if not self.following:
+            self.warning = self.gesture_msg
+            return
+        if self.stale or not self.ready:
+            self.warning = "手柄数据超时/缺失 -> 保持"
+            return
+
+        if self.enc is not None:
+            self.d_enc = self.enc_filter.update(self.enc, now)
+        if self.R_imu_base is not None and handle_imu_ready(self.state):
+            self.rpy = relative_rpy(self.state, self.R_imu_base)
+            self.d_rpy = self.imu_filter.update(self.rpy, now)
+
+        raw = list(self.q_anchor)
+        for i in range(3):
+            raw[i] += self.enc_signs[i] * self.d_enc[i]
+            raw[3 + i] += self.imu_signs[i] * self.d_rpy[i]
+
+        self.target = [
+            clamp(raw[i], self.lo[i], self.hi[i]) for i in range(6)
+        ]
+        self.limit_flags = [
+            abs(raw[i] - self.target[i]) > 1e-9 for i in range(6)
+        ]
+
+        q_cmd = [
+            clamp(
+                self.q_cmd[i]
+                + clamp(self.target[i] - self.q_cmd[i],
+                        -self.args.max_step, self.args.max_step),
+                self.lo[i],
+                self.hi[i],
+            )
+            for i in range(6)
+        ]
+        if self.q is not None and self.args.max_follow > 0:
+            q_cmd = [
+                clamp(q_cmd[i], self.q[i] - self.args.max_follow,
+                      self.q[i] + self.args.max_follow)
+                for i in range(6)
+            ]
+            q_cmd = [
+                clamp(q_cmd[i], self.lo[i], self.hi[i]) for i in range(6)
+            ]
+        self.q_cmd = q_cmd
+        self.warning = self.gesture_msg
+
+    def send(self):
+        if self.args.dry_run or not self.following:
+            return
+        if self.stale or not self.ready:
+            return
+        self.robot.move_js([float(v) for v in self.q_cmd])
+
+    # ---- 夹爪 -------------------------------------------------------------
+    def step_gripper(self, now):
+        if self.args.no_gripper or self.effector is None:
+            return
+        if (self.args.dry_run or not self.following or not self.motors_on
+                or self.stale):
+            return
+        ratio = self.trigger / 100.0
+        span = self.args.gripper_max - self.args.gripper_min
+        g_target = self.args.gripper_min + span * (
+            ratio if self.args.gripper_invert else 1.0 - ratio
+        )
+        step = self.args.gripper_speed / self.args.hz
+        self.grip_cmd += float(
+            np.clip(g_target - self.grip_cmd, -step, step)
+        )
+        if now - self.grip_t >= 0.05:
+            if (self.grip_sent is None
+                    or abs(self.grip_cmd - self.grip_sent) >= 0.002):
+                try:
+                    self.effector.move_gripper_m(
+                        value=float(self.grip_cmd),
+                        force=float(self.args.gripper_force),
+                    )
+                    self.grip_sent = self.grip_cmd
+                    self.grip_t = now
+                except Exception as exc:
+                    self.effector = None
+                    self.gesture_msg = f"夹爪失败: {exc}"
+
+
+# --------------------------------------------------------------------------- #
+# 回零
+# --------------------------------------------------------------------------- #
+def home_all(sides, args, stop):
+    if args.no_home:
+        return True, ""
+    targets = [np.clip(np.zeros(6), s.lo, s.hi) for s in sides]
+    dt = 1.0 / args.hz
+    deadline = time.monotonic() + args.home_timeout
+    while not stop["flag"] and time.monotonic() < deadline:
+        done = True
+        for side, target in zip(sides, targets):
+            q_now = read_arm_q_or_none(side.robot, 0.2)
+            if q_now is None:
+                return False, f"{side.name} 回零时无关节反馈"
+            side.q = q_now
+            delta = target - np.array(side.q_cmd)
+            if np.max(np.abs(delta)) > math.radians(args.home_tol_deg):
+                done = False
+            step = args.home_vel * dt
+            side.q_cmd = list(
+                np.clip(
+                    np.array(side.q_cmd) + np.clip(delta, -step, step),
+                    side.lo,
+                    side.hi,
+                )
+            )
+            if not args.dry_run:
+                side.robot.move_js([float(v) for v in side.q_cmd])
+        if done:
+            return True, ""
+        time.sleep(dt)
+    return False, "回零超时" if not stop["flag"] else "回零被中断"
+
+
+# --------------------------------------------------------------------------- #
+# 终端
+# --------------------------------------------------------------------------- #
+class EscReader:
+    """cbreak 模式下单字节 ESC 退出。"""
+
+    def __init__(self):
+        self.fd = None
+        if sys.stdin is not None and sys.stdin.isatty():
+            try:
+                self.fd = sys.stdin.fileno()
+            except (OSError, ValueError):
+                self.fd = None
+        self.saved = None
+
+    def __enter__(self):
+        if self.fd is not None:
+            try:
+                self.saved = termios.tcgetattr(self.fd)
+                tty.setcbreak(self.fd)
+            except termios.error:
+                self.fd = None
+                self.saved = None
+        return self
+
+    def pressed(self):
+        if self.fd is None:
+            return False
         try:
-            hz = float(hz)
-        except (TypeError, ValueError):
-            hz = 0.0
-        return np.array(ja.msg, dtype=float), hz
+            ready, _, _ = select.select([self.fd], [], [], 0)
+            if not ready:
+                return False
+            data = os.read(self.fd, 1)
+        except OSError:
+            return False
+        return data == b"\x1b"
 
-    def motion_done(self):
-        st = self.robot.get_arm_status()
-        return st is not None and getattr(st.msg, "motion_status", 1) == 0
+    def __exit__(self, *_exc):
+        if self.fd is not None and self.saved is not None:
+            try:
+                termios.tcsetattr(self.fd, termios.TCSADRAIN, self.saved)
+            except termios.error:
+                pass
 
-    def fps(self):
-        try:
-            v = self.robot.get_fps()
-            return float(v)
-        except Exception:
-            return 0.0
+
+def render(sides, args, elapsed, cols, color):
+    rule = "─" * max(20, min(cols - 1, 110))
+    title = " UMA 双手柄 -> Piper X 双臂"
+    right = f"spd={args.speed}%  {mmss(elapsed)}"
+    pad = max(1, cols - len(title) - len(right))
+    lines = [title + " " * pad + right, rule]
+
+    for s in sides:
+        if s.arm_dead:
+            state = paint(RED, "ARM LOST", color)
+        elif s.following:
+            state = paint(GREEN, "FOLLOW", color)
+        elif s.motors_on:
+            state = paint(YELLOW, "MOTORS ON", color)
+        else:
+            state = paint(YELLOW, "MOTORS OFF", color)
+        if args.dry_run:
+            state += "  " + paint(YELLOW, "DRY", color)
+
+        lines.append(
+            f" {s.name.upper():<5} handle={s.handle_iface:<4} "
+            f"arm={s.arm_iface:<4}  {state}"
+        )
+        lines.append(f"   Arm  {fmt_q(s.q)} deg")
+        lines.append(f"   Cmd  {fmt_q(s.q_cmd)} deg")
+        if s.enc is None:
+            lines.append("   Enc  waiting")
+        else:
+            lines.append(
+                f"   Enc  {fmt_deg(s.enc)} deg"
+                f"   dE {fmt_deg(s.d_enc)}"
+            )
+        lines.append(
+            f"   IMU  {fmt_deg(s.rpy)} deg"
+            f"   d  {fmt_deg(s.d_rpy)}"
+        )
+
+        gs = s.gripper_status()
+        if gs is None:
+            gtxt = "off" if args.no_gripper else "waiting"
+        else:
+            cmd_mm = (s.grip_cmd if s.grip_cmd is not None else 0.0) * 1000
+            gtxt = (f"cmd {cmd_mm:5.1f} mm  "
+                    f"act {gs[0] * 1000:5.1f} mm  "
+                    f"force {gs[1]:4.2f} N")
+        lines.append(f"   Grip trig={s.trigger:3d}%  {gtxt}")
+
+        flags = []
+        if s.stale:
+            flags.append("手柄超时->保持")
+        if any(s.limit_flags):
+            flags.append("关节限位夹紧")
+        if s.warning:
+            flags.append(s.warning)
+        lines.append(
+            "   Status " + ("正常" if not flags else "  ".join(flags))
+        )
+        lines.append(rule)
+
+    lines.append(paint(
+        DIM,
+        " 双击内键：左 0x02 / 右 0x01 = 使能/失能（失能会掉力矩）"
+        "    ESC / Ctrl-C = 退出",
+        color,
+    ))
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------- #
+# 主程序
+# --------------------------------------------------------------------------- #
+def wait_handle(device, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        state = device.get_uma_state()
+        if handle_ready(state):
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def stop_all(sides, emergency=False):
+    if emergency:
+        for s in sides:
+            emergency_stop(s.robot)
+    for s in sides:
+        disable_motors(s.robot)
 
 
 def main():
-    ap = argparse.ArgumentParser(description="UMA → Piper X 遥操作（驱动真机）")
-    ap.add_argument("--master", default="can0", help="示教器 CAN，默认 can0")
-    ap.add_argument("--slave", default="can1", help="从臂 CAN，默认 can1")
-    ap.add_argument("--firmware", default="default", help="piper_x 固件 profile")
-    ap.add_argument("--speed", type=int, default=10, help="速度百分比，默认 10，上限 100")
-    ap.add_argument("--rate", type=float, default=50.0, help="指令频率 Hz，默认 50")
-    ap.add_argument("--max-vel", type=float, default=0.5, help="软件限幅 rad/s，默认 0.5")
-    ap.add_argument("--ik-iters", type=int, default=12,
-                    help="每周期 IK 迭代上限，默认 12（实时性优先）")
-    ap.add_argument("--home-vel", type=float, default=0.2, help="回零速度 rad/s，默认 0.2")
-    ap.add_argument("--home-tol-deg", type=float, default=0.5, help="回零到位阈值，度")
-    ap.add_argument("--home-pose", default=None,
-                    help="回零目标关节角（度，6 个逗号分隔）。默认全零；"
-                         "全零是折叠奇异位形，跟随时部分方向会受限")
-    ap.add_argument("--direct", action="store_true",
-                    help="直接映射：J1←Enc2、J2←Enc3、J3←Enc4（J4..J6 保持不动）")
-    ap.add_argument("--direct-wrist", action="store_true",
-                    help="直接映射时额外用 IMU 姿态驱动 J4..J6")
-    ap.add_argument("--signs", default="1,1,1",
-                    help="直接映射三个编码器符号，默认 1,1,1")
-    ap.add_argument("--wrist-invert", action="store_true",
-                    help="IMU 安装方向相反时，反转 J4..J6 的旋转增量")
-    ap.add_argument("--log", default=None,
-                    help="每个控制周期写 CSV 日志的路径，用于事后分析")
-    ap.add_argument("--fixed-mode", action="store_true",
-                    help="只设置一次 js 运动模式（默认每帧都设，与 SDK 行为一致）")
-    ap.add_argument("--dry-run", action="store_true", help="只计算不发送指令")
-    ap.add_argument("--no-home", action="store_true", help="跳过回零，直接跟随")
-    ap.add_argument("--yes", action="store_true", help="跳过启动确认")
-    ap.add_argument("--disable-on-exit", action="store_true",
-                    help="遥操作退出时撤销使能（默认不撤销）")
-    ap.add_argument("--disable-only", action="store_true",
-                    help="只撤销使能后退出，不连接示教器、不运动")
-    args = ap.parse_args(_join_negative_values(sys.argv[1:]))
+    args = parse_args()
 
-    if not 0 <= args.speed <= 100:
-        print("--speed 必须在 0..100")
-        return 1
-    try:
-        signs = tuple(float(v) for v in args.signs.split(","))
-        if len(signs) != 3:
-            raise ValueError
-    except ValueError:
-        print("--signs 需要 3 个逗号分隔的数，如 1,1,1 或 -1,1,-1")
-        return 1
-    if args.speed > 20:
-        print(f"警告：--speed {args.speed}% 超过建议值，继续请自行评估风险。")
+    if not 1 <= args.speed <= SPEED_CAP:
+        print(f"[!] --speed 必须在 1..{SPEED_CAP}", file=sys.stderr)
+        return 2
+    if args.hz < 5:
+        print("[!] --hz 至少为 5", file=sys.stderr)
+        return 2
+    if args.max_step <= 0 or args.max_follow < 0:
+        print("[!] --max-step 必须 > 0，--max-follow 必须 >= 0",
+              file=sys.stderr)
+        return 2
+    if not (0.0 <= args.gripper_min <= args.gripper_max <= 0.1):
+        print("[!] 需要 0 <= --gripper-min <= --gripper-max <= 0.1",
+              file=sys.stderr)
+        return 2
+    if args.gripper_speed <= 0 or not 0.0 <= args.gripper_force <= 3.0:
+        print("[!] 夹爪速度需 > 0，力需在 0..3 N", file=sys.stderr)
+        return 2
+    if args.home_vel <= 0 or args.home_timeout <= 0:
+        print("[!] --home-vel 和 --home-timeout 必须 > 0", file=sys.stderr)
+        return 2
+    if args.double_window < 0:
+        print("[!] --double-window 必须 >= 0", file=sys.stderr)
+        return 2
+    if len({args.left_handle, args.right_handle,
+            args.left_arm, args.right_arm}) != 4:
+        print("[!] 四条 CAN 接口必须互不相同", file=sys.stderr)
+        return 2
 
-    log_f = None
-    log_w = None
+    args.left_enc_signs = parse_signs(args.left_enc_signs, "--left-enc-signs")
+    args.right_enc_signs = parse_signs(args.right_enc_signs, "--right-enc-signs")
+    args.left_imu_signs = parse_signs(args.left_imu_signs, "--left-imu-signs")
+    args.right_imu_signs = parse_signs(args.right_imu_signs, "--right-imu-signs")
 
-    # ------------------------------------------------ 连接
-    print("连接从臂 ...")
-    try:
-        slave = Slave(args.slave, args.firmware, args.speed)
-    except Exception as exc:
-        print(f"从臂连接失败 ({args.slave}): {exc}")
-        return 1
+    stop = {"flag": False}
 
-    # ------------------------------------------------ 只失能模式
-    if args.disable_only:
-        before = slave.enable_status()
-        print(f"当前使能状态: {before}")
-        print("警告：失能后电机失去保持力矩，机械臂可能因重力下沉。")
-        if not args.yes:
-            try:
-                if input("  输入 disable 确认：").strip().lower() != "disable":
-                    print("已取消。")
-                    slave.robot.disconnect()
-                    return 0
-            except EOFError:
-                print("无交互输入，已取消。加 --yes 可跳过确认。")
-                slave.robot.disconnect()
-                return 0
-        ok, status = slave.disable_wait()
-        print(f"失能结果: {'成功' if ok else '未确认'}")
-        print(f"关节使能状态: {status}（False/False... 表示已失能）")
-        slave.robot.disconnect()
-        return 0 if ok else 1
+    def on_signal(_signum, _frame):
+        stop["flag"] = True
 
-    print("连接示教器 ...")
-    if os.path.isdir(UMA_PATH) and UMA_PATH not in sys.path:
-        sys.path.insert(0, UMA_PATH)
-    try:
-        from uma_sdk import UmaBase
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
 
-        uma = UmaBase.open(args.master)
-    except Exception as exc:
-        print(f"示教器连接失败 ({args.master}): {exc}")
-        slave.robot.disconnect()
-        return 1
+    handles = {}
+    robots = []
+    sides = []
+    fatal = False
+    exit_note = ""
+    t_start = time.monotonic()
 
     try:
-        q_now = slave.wait_joints(3.0)
-        if q_now is None:
-            print(f"从臂无关节反馈，检查 {args.slave} 与从臂连接。")
-            return 1
+        detect_buses(args)
 
-        st = uma.get_uma_state()
-        end = time.monotonic() + 5.0
-        while time.monotonic() < end:
-            st = uma.get_uma_state()
-            if all(st.mt_sensor_get[i] > 0 for i in ENC_IDX) and st.imu_orientation_get > 0:
-                break
-            time.sleep(0.02)
-        else:
-            print(f"示教器无数据，检查 {args.master}。")
-            return 1
+        for name in ("left", "right"):
+            iface = getattr(args, f"{name}_handle")
+            print(f"连接{name}示教器 {iface} ...", flush=True)
+            device = UmaBase.open(iface)
+            if not wait_handle(device):
+                device.disconnect()
+                raise RuntimeError(f"{name} 示教器无数据 ({iface})")
+            handles[name] = device
 
-        # -------------------------------------------- 启动检查清单
+        for name in ("left", "right"):
+            iface = getattr(args, f"{name}_arm")
+            print(f"连接{name}机械臂 {iface} ...", flush=True)
+            robot, fw, profile = open_piper(iface, args.robot)
+            robots.append(robot)
+            q = read_arm_q(robot, 3.0)
+            lo, hi = joint_limits(args.robot)
+            hard = precheck_state(robot, q, lo, hi)
+            if hard:
+                raise RuntimeError(
+                    f"{name} 机械臂预检失败: " + "; ".join(hard)
+                )
+
+            side = Side(
+                name, args, handles[name],
+                getattr(args, f"{name}_handle"), robot, iface, lo, hi,
+            )
+            side.q = q
+            side.q_cmd = list(q)
+            side.target = list(q)
+            side.last_arm_rx = time.monotonic()
+
+            if not args.no_gripper:
+                try:
+                    side.effector = robot.init_effector(
+                        robot.OPTIONS.EFFECTOR.AGX_GRIPPER
+                    )
+                    gs = side.gripper_status()
+                    side.grip_cmd = (
+                        clamp(gs[0], args.gripper_min, args.gripper_max)
+                        if gs is not None
+                        else args.gripper_min
+                    )
+                except Exception as exc:
+                    print(f"[!] {name} 夹爪初始化失败，继续不驱动夹爪: {exc}",
+                          file=sys.stderr)
+                    side.effector = None
+                    side.grip_cmd = None
+
+            sides.append(side)
+            print(
+                f"  {name}: fw={fw.get('software_version', '?')} "
+                f"profile={profile}  q={fmt_q(q)} deg",
+                flush=True,
+            )
+
         print("\n─── 启动检查 ───")
-        print(f"  从臂当前角度: {fmt_q(q_now)} (deg)")
-        print(f"  速度上限    : {args.speed}%")
-        print(f"  软件限幅    : {args.max_vel:.2f} rad/s（指令频率 {args.rate:.0f} Hz）")
-        print(f"  回零速度    : {args.home_vel:.2f} rad/s"
-              + ("（跳过回零）" if args.no_home else ""))
-        print(f"  模式        : {'空跑，不发指令' if args.dry_run else '真机运行'}")
-        print(f"  退出行为    : {'撤销使能' if args.disable_on_exit else '保持使能'}")
+        for s in sides:
+            print(f"  {s.name:<5} 手柄 {s.handle_iface} -> 机械臂 {s.arm_iface}"
+                  f"  安装位 {s.install}")
+            print(f"        编码器符号 {s.enc_signs}  IMU 符号 {s.imu_signs}")
+        print(f"  速度      : {args.speed}% (硬上限 {SPEED_CAP}%)")
+        print(f"  控制频率  : {args.hz:.0f} Hz  每周期限幅 {args.max_step} rad")
+        print(f"  回零      : "
+              + ("跳过" if args.no_home
+                 else f"两侧缓慢回零 {args.home_vel} rad/s"))
+        print(f"  夹爪      : "
+              + ("关闭" if args.no_gripper
+                 else f"比例控制 {args.gripper_max * 1000:.0f} -> "
+                      f"{args.gripper_min * 1000:.0f} mm"))
+        print(f"  模式      : "
+              + ("空跑，不使能、不发送" if args.dry_run else "真机运行"))
         print("  确认工作空间内无人，急停可用。")
-        if not args.yes:
-            try:
+
+        if not args.dry_run:
+            if not args.yes:
+                if not (sys.stdin is not None and sys.stdin.isatty()):
+                    raise RuntimeError("非交互环境请加 --yes 确认")
                 if input("  输入 go 开始：").strip().lower() != "go":
                     print("已取消。")
                     return 0
-            except EOFError:
-                print("无交互输入，已取消。加 --yes 可跳过确认。")
-                return 0
 
-        # -------------------------------------------- 限速 + 使能
-        if not args.dry_run:
-            slave.set_speed()
-            if args.fixed_mode:
-                try:
-                    slave.robot.set_auto_set_motion_mode_enabled(False)
-                    print("已关闭每帧自动设置模式（--fixed-mode）")
-                except Exception as exc:
-                    print(f"关闭自动模式失败（继续）：{exc}")
-            print("使能中 ...")
-            if not slave.enable_wait():
-                print("使能失败，退出（未做任何运动）。")
-                return 1
-            st_en = slave.enable_status()
-            print(f"使能状态: {st_en}")
-            if st_en is not None and not all(st_en):
-                print("警告：并非所有关节都已使能，机械臂可能不响应指令。")
-            if args.fixed_mode:
-                try:
-                    slave.robot.set_motion_mode("js")
-                    print("运动模式设为 js（使能后设置）")
-                except Exception as exc:
-                    print(f"设置运动模式失败：{exc}")
-        else:
-            print("空跑模式：不配置速度、不使能、不发送。")
+            for s in sides:
+                pos = getattr(s.robot.OPTIONS.INSTALLATION_POS, s.install)
+                s.robot.set_installation_pos(pos)
+                s.robot.set_speed_percent(args.speed)
 
-        stop = {"flag": False}
+            print("使能两侧 ...", flush=True)
+            for s in sides:
+                if not enable_motors(s.robot):
+                    raise RuntimeError(f"{s.name} 使能失败")
+                s.motors_on = True
+                s.robot.set_speed_percent(args.speed)
+            for s in sides:
+                s.q = read_arm_q(s.robot, 3.0)
+                s.q_cmd = list(s.q)
 
-        def on_signal(signum, frame):
-            stop["flag"] = True
+            if not args.no_home:
+                print("两侧缓慢回零 ...", flush=True)
+                ok, msg = home_all(sides, args, stop)
+                if not ok:
+                    raise RuntimeError(f"回零失败: {msg}")
+                print("回零完成，当前指令: "
+                      + " | ".join(
+                          f"{s.name} {fmt_q(s.q_cmd)}" for s in sides
+                      ) + " deg")
 
-        signal.signal(signal.SIGTERM, on_signal)
-        signal.signal(signal.SIGINT, on_signal)
+        now = time.monotonic()
+        for s in sides:
+            state = s.handle.get_uma_state()
+            s.state = state
+            s.R_imu_base = imu_rotation(state)
+            s.enc_filter.reset(handle_e(state), now)
+            s.imu_filter.reset([0.0, 0.0, 0.0], now)
+            s.q_anchor = list(s.q_cmd)
+            s.following = True
+            s.last_arm_rx = now
+            s.key_monitor = KeyMonitor(s.handle)
+            s.key_monitor.start()
 
-        rate = max(5.0, args.rate)
-        dt = 1.0 / rate
-        dq_max = args.max_vel * dt
-        dq_max_hard = min(dq_max, 0.02)
+        t_start = time.monotonic()
+        dt = 1.0 / args.hz
+        draw_period = 0.1 if sys.stdout.isatty() else 1.0
+        last_draw = 0.0
 
-        # -------------------------------------------- 回零
-        q_cmd = q_now.copy()
-        phase = "HOMING"
-        home_target = np.zeros(6)
-        if args.home_pose:
-            vals = [float(v) for v in args.home_pose.split(",")]
-            if len(vals) != 6:
-                print("--home-pose 需要 6 个角度（度）")
-                return 1
-            home_target = np.radians(vals)
-        home_target = np.clip(home_target, Q_LO, Q_HI)
-        if not np.any(home_target) and not args.direct:
-            print("提示：回零目标是全零折叠位形（J2/J3/J4 平行，接近奇异），"
-                  "IK 模式下从该位形起步时部分方向跟随会受限。")
-
-        if not args.no_home:
-            print("缓慢回零 ...")
-            home = home_target
-            t_home_end = time.monotonic() + 120.0
-            while not stop["flag"] and time.monotonic() < t_home_end:
-                delta = home - q_cmd
-                if np.max(np.abs(delta)) < math.radians(args.home_tol_deg):
+        print("进入跟随。双击内键可单独停止该侧。", flush=True)
+        with Screen(color=not args.no_color, interactive=True) as screen, \
+                EscReader() as esc:
+            while not stop["flag"]:
+                loop_t = time.monotonic()
+                if esc.pressed():
+                    exit_note = "ESC"
                     break
-                step = args.home_vel * dt
-                q_cmd = q_cmd + np.clip(delta, -step, step)
-                q_cmd = np.clip(q_cmd, Q_LO, Q_HI)
-                if not args.dry_run:
-                    slave.send(q_cmd)
-                time.sleep(dt)
-            else:
-                if not stop["flag"]:
-                    print("回零超时，保持当前姿态。")
-            if stop["flag"]:
-                print(f"回零中断，当前指令: {fmt_q(q_cmd)} (deg)")
-            else:
-                print(f"回零完成，当前指令: {fmt_q(q_cmd)} (deg)")
 
-        if stop["flag"]:
-            print("\n收到停止信号，未进入跟随。")
-            return 0
+                for s in sides:
+                    s.refresh_handle(loop_t)
+                    s.read_arm(loop_t)
+                    if s.arm_dead:
+                        fatal = True
+                        exit_note = f"{s.name} 机械臂反馈丢失"
+                        break
+                    s.process_keys(loop_t)
+                    # 使能/失能可能阻塞数秒；用新时间戳刷新，避免滤波器吃到旧 dt。
+                    now2 = time.monotonic()
+                    s.refresh_handle(now2)
+                    s.update_mapping(now2)
+                    s.send()
+                    s.step_gripper(now2)
+                if fatal:
+                    break
 
-        # -------------------------------------------- 锚点
-        enc_base = np.array([st.mt_sensor_states[i].angle_deg for i in ENC_IDX])
-        o = st.imu_orientation_state
-        R_imu_base = quat_to_rot(o.w, o.x, o.y, o.z)
-        p_h0 = handle_position(enc_base, enc_base, 1.0)
-        enc_prev = enc_base.copy()
-        enc_acc = np.zeros(3)
-        R_a0, p_a0 = fk(q_cmd)
-        q_anchor = q_cmd.copy()
-        R36_0 = wrist_rotation_anchor(q_anchor)
+                if loop_t - last_draw >= draw_period:
+                    cols = shutil.get_terminal_size((100, 30)).columns
+                    screen.draw(render(
+                        sides, args, loop_t - t_start, cols, screen.color
+                    ))
+                    last_draw = loop_t
 
-        phase = "DRY" if args.dry_run else "TELEOP"
-        if not args.dry_run:
-            print("进入跟随。Ctrl-C 停止，机械臂将保持使能。")
+                sleep = dt - (time.monotonic() - loop_t)
+                if sleep > 0:
+                    time.sleep(sleep)
 
-        # -------------------------------------------- 跟随
-        print(CLEAR, end="", flush=True)
-        t0 = time.monotonic()
-        last_print = 0.0
-        cnt_prev = st.mt_sensor_get[ENC_IDX[0]]
-        hz_cnt_prev = cnt_prev
-        hz_t = time.monotonic()
-        master_hz = slave_hz = ctrl_hz = 0.0
-        cycle = 0
-        ik_iters = args.ik_iters
-        last_fresh = time.monotonic()
-        hold = False
-
-        # 日志：每个控制周期一行，用于定位跟随异常与从臂卡死
-        log_f = log_w = None
-        if args.log:
-            log_f = open(args.log, "w", newline="", encoding="utf-8")
-            log_w = csv.writer(log_f)
-            log_w.writerow([
-                "t", "enc2", "enc3", "enc4", "n2", "n3", "n4",
-                "d2", "d3", "d4", "rej2", "rej3", "rej4",
-                "acc2", "acc3", "acc4",
-                "q1", "q2", "q3", "q4", "q5", "q6",
-                "a1", "a2", "a3", "a4", "a5", "a6",
-                "slave_ok", "slave_hz", "sent", "send_err",
-                "can_state", "can_ctrl", "rx_pkt", "tx_pkt", "rx_err", "tx_err",
-                "arm_status", "err_status", "motion_status", "comm_err",
-                "enabled_n",
-            ])
-            print(f"日志写入 {args.log}")
-
-        slave_dead_since = None
-        cs_t = 0.0
-        cs = {}
-        log_t = 0.0
-        send_err = ""
-        comm_err = ""
-        alarm_shown = False
-        bus_dead = False
-        enabled_n = -1
-        try:
-            st_en0 = slave.enable_status()
-            enabled_n = sum(1 for v in st_en0 if v) if st_en0 else 0
-        except Exception:
-            pass
-
-        while not stop["flag"]:
-            loop_t = time.monotonic()
-
-            st = uma.get_uma_state()
-            raw = np.array([st.mt_sensor_states[i].angle_deg for i in ENC_IDX])
-            counts = [st.mt_sensor_get[i] for i in ENC_IDX]
-            o = st.imu_orientation_state
-            R_imu = quat_to_rot(o.w, o.x, o.y, o.z)
-
-            cnt = st.mt_sensor_get[ENC_IDX[0]]
-            if cnt != cnt_prev:
-                last_fresh = loop_t
-                cnt_prev = cnt
-
-            stale = (loop_t - last_fresh) > 0.3
-            if stale:
-                hold = True
-
-            # 从臂反馈看门狗：连续 0.5 s 无数据就停止发送
-            try:
-                slave_ok = bool(slave.robot.is_ok())
-            except Exception:
-                slave_ok = False
-            if slave_ok:
-                slave_dead_since = None
-            elif slave_dead_since is None:
-                slave_dead_since = loop_t
-            slave_dead = (slave_dead_since is not None
-                          and (loop_t - slave_dead_since) > 0.5)
-            if slave_dead:
-                hold = True
-
-            try:
-                comm_err = str(slave.robot.get_comm_error()) \
-                    if slave.robot.has_comm_error() else ""
-            except Exception as exc:
-                comm_err = f"err:{exc}"
-
-            d_enc, enc_prev, rej = track_encoders(enc_prev, raw)
-            enc_acc += d_enc
-            p_h = handle_position(enc_base + enc_acc, enc_base, 1.0)
-            R_h = R_imu_base.T @ R_imu
-
-            p_t = p_a0 + (p_h - p_h0)
-            R_t = R_h @ R_a0
-            in_ws = bool(np.all(p_t >= WS_MIN) and np.all(p_t <= WS_MAX))
-
-            if args.direct:
-                R_d = R_h.T if args.wrist_invert else R_h
-                q_target = direct_joints(np.radians(enc_acc), R36_0 @ R_d,
-                                         q_anchor, signs,
-                                         use_wrist=args.direct_wrist)
-                ep = er = 0.0
-                ik_ok = True
-                in_ws = True
-            else:
-                q_target, ep, er, ik_ok = solve_ik(q_cmd, R_t, p_t, max_iter=ik_iters)
-            cycle += 1
-
-            sent = False
-            if not hold and in_ws:
-                q_cmd = q_cmd + np.clip(q_target - q_cmd, -dq_max_hard, dq_max_hard)
-                q_cmd = np.clip(q_cmd, Q_LO, Q_HI)
-                if not args.dry_run:
-                    try:
-                        slave.send(q_cmd)
-                        sent = True
-                        send_err = ""
-                    except Exception as exc:
-                        send_err = f"{type(exc).__name__}:{exc}"
-                        slave_dead_since = slave_dead_since or loop_t
-
-            now = time.monotonic()
-
-            # CAN 链路统计（1 秒一次），用于判断是否 bus-off / 误码
-            if now - cs_t > 1.0:
-                cs = can_stats(args.slave)
-                cs_t = now
-
-            # 日志采样（20 Hz）
-            if log_w is not None and now - log_t >= 0.05:
-                log_t = now
-                act, _hz = slave.actual()
-                a = list(act) if act is not None else [float("nan")] * 6
-                try:
-                    ast = slave.robot.get_arm_status()
-                    if ast is not None:
-                        arm_st = str(getattr(ast.msg, "arm_status", ""))
-                        err_st = flat_err(getattr(ast.msg, "err_status", None))
-                        mot_st = str(getattr(ast.msg, "motion_status", ""))
-                    else:
-                        arm_st = err_st = mot_st = ""
-                except Exception:
-                    arm_st = err_st = mot_st = "ERR"
-                log_w.writerow([
-                    f"{now - t0:.3f}",
-                    f"{raw[0]:.3f}", f"{raw[1]:.3f}", f"{raw[2]:.3f}",
-                    counts[0], counts[1], counts[2],
-                    f"{d_enc[0]:.4f}", f"{d_enc[1]:.4f}", f"{d_enc[2]:.4f}",
-                    int(rej[0]), int(rej[1]), int(rej[2]),
-                    f"{enc_acc[0]:.4f}", f"{enc_acc[1]:.4f}", f"{enc_acc[2]:.4f}",
-                    *[f"{v:.5f}" for v in q_cmd],
-                    *[f"{v:.5f}" if v == v else "" for v in a],
-                    int(slave_ok), f"{slave_hz:.1f}", int(sent), send_err,
-                    cs.get("state", ""), cs.get("can", ""),
-                    cs.get("rx_packets", -1), cs.get("tx_packets", -1),
-                    cs.get("rx_errors", -1), cs.get("tx_errors", -1),
-                    arm_st, err_st, mot_st, comm_err, enabled_n,
-                ])
-                log_f.flush()
-
-            # TX 缓冲区耗尽 = 适配器/USB 链路卡死，继续发只会堆积
-            if "No buffer space" in comm_err and not bus_dead:
-                bus_dead = True
-                hold = True
-                print("\n★ CAN 发送缓冲区溢出（ENOBUFS），适配器可能已卡死，停止发送。")
-                print(f"   tx_pkt={cs.get('tx_packets', -1)} rx_pkt={cs.get('rx_packets', -1)} "
-                      f"can={cs.get('can', '?')}")
-                print("   处理：拔插 USB-CAN 适配器，然后重跑 can_identify.py 确认接口恢复。")
-
-            if slave_dead and not alarm_shown:
-                alarm_shown = True
-                print(f"\n★ 从臂失联，已停止发送指令（约 {loop_t - slave_dead_since:.1f} s 无数据）")
-                print(f"   can 状态 : {cs.get('state', '?')} / {cs.get('can', '?')}")
-                print(f"   rx={cs.get('rx_packets', -1)} tx={cs.get('tx_packets', -1)} "
-                      f"rx_err={cs.get('rx_errors', -1)} tx_err={cs.get('tx_errors', -1)}")
-                print(f"   SDK      : is_ok={slave_ok} comm_error={comm_err!r}")
-                print("   建议：运行 python3 can_identify.py 看 can1 是否还有报文；"
-                      "若 rx 不再增长，说明从臂侧已停发。")
-            if now - hz_t > 0.5:
-                master_hz = ((cnt - hz_cnt_prev) % 10000) / (now - hz_t)
-                hz_cnt_prev = cnt
-                ctrl_hz = cycle / (now - hz_t)
-                cycle = 0
-                hz_t = now
-
-            actual = None
-            if now - last_print >= 0.5:
-                last_print = now
-                actual, slave_hz = slave.actual()
-                if actual is None:
-                    actual = q_cmd
-                    slave_hz = 0.0
-                d_rpy = rot_to_rpy(R_h)
-                print(RESET + render({
-                    "phase": "HOLD" if hold else phase,
-                    "speed": args.speed,
-                    "max_vel": args.max_vel,
-                    "rate": rate,
-                    "actual": actual,
-                    "cmd": q_cmd,
-                    "ep": ep,
-                    "er": er,
-                    "slave_hz": slave_hz,
-                    "ctrl_hz": ctrl_hz,
-                    "enc": enc_acc,
-                    "raw": raw.copy(),
-                    "counts": counts,
-                    "dpmag": float(np.linalg.norm(p_h - p_h0)),
-                    "drot": float(math.degrees(np.linalg.norm(d_rpy))),
-                    "master_hz": master_hz,
-                    "in_ws": in_ws,
-                    "stale": stale,
-                    "ik_ok": ik_ok,
-                    "slave_dead": slave_dead,
-                    "direct": args.direct,
-                    "direct_wrist": args.direct_wrist,
-                    "uptime": now - t0,
-                }), flush=True)
-
-            sleep = dt - (time.monotonic() - loop_t)
-            if sleep > 0:
-                time.sleep(sleep)
-
+    except KeyboardInterrupt:
+        exit_note = "Ctrl+C"
+    except Exception as exc:
+        fatal = True
+        exit_note = f"fatal: {exc}"
+        print(f"\n[!] {exit_note}", file=sys.stderr)
     finally:
-        try:
-            if log_f is not None:
-                log_f.close()
-                print(f"\n日志已保存: {args.log}")
-        except Exception:
-            pass
-        print("\n\n已停止发送指令。")
-        if args.disable_on_exit:
-            ok, status = slave.disable_wait()
-            print(f"失能结果: {'成功' if ok else '未确认'}  关节状态: {status}")
-        elif args.dry_run:
-            print("空跑模式：未使能、未发送任何指令，机械臂状态未改变。")
+        for s in sides:
+            if s.key_monitor is not None:
+                s.key_monitor.stop()
+                s.key_monitor = None
+
+        if fatal:
+            stop_all(sides, emergency=True)
         else:
-            print("机械臂保持使能并停在最后指令位置。")
-            print("释放使能: python3 teleop_piperx.py --disable-only")
-        try:
-            uma.disconnect()
-        except Exception:
-            pass
-        try:
-            slave.robot.disconnect()
-        except Exception:
-            pass
-    return 0
+            for s in sides:
+                if (s.following and s.motors_on
+                        and not args.dry_run and s.q is not None):
+                    try:
+                        s.robot.move_js([float(v) for v in s.q])
+                    except Exception:
+                        pass
+            if args.disable_on_exit:
+                for s in sides:
+                    disable_motors(s.robot)
+
+        for robot in robots:
+            try:
+                robot.disconnect()
+            except Exception:
+                pass
+        for device in handles.values():
+            try:
+                device.disconnect()
+            except Exception:
+                pass
+
+        if exit_note:
+            print(f"\n退出：{exit_note}")
+        if fatal:
+            if any(s.motors_on for s in sides):
+                print("两侧已停止并使能撤销。")
+            else:
+                print("启动失败，未使能机械臂。")
+        elif args.dry_run:
+            print("空跑结束：未使能、未发送任何指令。")
+        elif not any(s.motors_on for s in sides):
+            print("机械臂未使能，已退出。")
+        else:
+            print("机械臂保持使能并停在最后姿态。")
+
+    return 0 if not fatal else 1
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())
