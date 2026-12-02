@@ -48,6 +48,7 @@ uv run python tools/show_handle.py --simulate --once
 - `teleop_piperx_direct.py`：E1/E2/E3 -> J1/J2/J3，J4-J6 保持不动，不使用按键手势。
 - `teleop_piper_test.py`：手柄位姿 -> IK 映射调试/测试，默认仿真。
 - `teleop_piperx.py`：较早的完整遥操作管线（中文界面），默认真机。
+- `teleop_piperx_pitch.py`：`teleop_piperx.py` 的实验分支，IMU 改走旋转向量（`--imu-math rotvec`，安装旋转默认 `0,0,0`），无欧拉角奇异，其余行为相同。
 - `uma_piperx_map.py`：只读映射/IK 可视化，不连接从臂。
 - 其余为维护/诊断脚本：`home_piperx.py`、`reset_piperx.py`、`disable_piperx.py`、`check_piperx_zero.py`、`read_arm_joints.py`、`read_handle_joints.py`、`watch_handle_key.py`。
 
