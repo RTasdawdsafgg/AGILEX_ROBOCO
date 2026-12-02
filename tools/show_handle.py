@@ -5,10 +5,16 @@ Read-only: sends no reset, motor or light command.
 
 Run from the repository root:
 
-    .venv/bin/python tools/show_handle.py --can can0
-    .venv/bin/python tools/show_handle.py --can right_uma --hz 20
-    .venv/bin/python tools/show_handle.py --simulate        # no hardware
-    .venv/bin/python tools/show_handle.py --can can0 --once # one snapshot
+    .venv/bin/python tools/show_handle.py                      # both handles
+    .venv/bin/python tools/show_handle.py --side left          # can0 only
+    .venv/bin/python tools/show_handle.py --side right         # can3 only
+    .venv/bin/python tools/show_handle.py --can can0 --hz 20   # explicit bus
+    .venv/bin/python tools/show_handle.py --simulate           # no hardware
+    .venv/bin/python tools/show_handle.py --side right --once  # one snapshot
+
+``--side`` resolves to the repository's CAN convention (can0 = left handle,
+can3 = right handle) and verifies the USB serial against the udev rules before
+reading, so "right" cannot silently open the left handle.
 
 The display redraws in place on the terminal's alternate screen, so it never
 scrolls or leaves a trail. When stdout is not a TTY it prints one snapshot per
@@ -33,6 +39,11 @@ RED = "\x1b[31m"
 YELLOW = "\x1b[33m"
 
 CLICK_NAMES = {0: "-", 1: "click", 2: "double", 3: "long"}
+
+# Same convention as piper_common.CAN_PAIRS / tools/udev/80-agilex-can.rules.
+HANDLE_IFACES = {"left": "can0", "right": "can3"}
+SIDE_LABELS = {"left": "左", "right": "右"}
+ENC_IDX = (1, 2, 3)  # E1..E3 are the three knobs
 
 
 # --------------------------------------------------------------------------- #
@@ -174,6 +185,7 @@ def render(
     simulated: bool = False,
     link: str = "UP",
     hint: str = "",
+    label: str = "",
 ) -> str:
     rule = "-" if ascii_mode else "─"
     sep = rule * max(20, min(cols - 1, 110))
@@ -181,7 +193,11 @@ def render(
     lines: list[str] = []
 
     # -- header ------------------------------------------------------------
-    title = " UMA handle encoders" + ("  [SIMULATED]" if simulated else "")
+    title = " UMA handle encoders"
+    if label:
+        title += f" [{label}]"
+    if simulated:
+        title += "  [SIMULATED]"
     link_plain = f"[{link}]"
     right_plain = f"{iface}  {link_plain}  {hz:4.1f} Hz  {mmss(elapsed)}"
     pad = max(1, cols - len(title) - len(right_plain))
@@ -309,11 +325,26 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("--can", default="can0", help="SocketCAN interface (default: can0)")
+    parser.add_argument(
+        "--side",
+        default="both",
+        choices=("left", "right", "both"),
+        help="which teaching handle to read (left=can0, right=can3, "
+             "both=display both; default: both)",
+    )
+    parser.add_argument(
+        "--can",
+        default=None,
+        help="explicit SocketCAN interface; overrides --side "
+             "(e.g. can0, can3)",
+    )
     parser.add_argument("--hz", type=float, default=10.0, help="redraw rate (default: 10)")
     parser.add_argument("--timeout", type=float, default=10.0,
-                        help="seconds to wait for first encoder frame; 0 waits forever")
-    parser.add_argument("--once", action="store_true", help="print one snapshot and exit")
+                        help="seconds to wait for the first complete "
+                             "E1/E2/E3 frame set; 0 waits forever")
+    parser.add_argument("--once", action="store_true",
+                        help="print one snapshot (waits until E1/E2/E3 all "
+                             "have data) and exit")
     parser.add_argument("--simulate", action="store_true",
                         help="show synthetic data (no hardware)")
     parser.add_argument("--imu", action="store_true", help="show handle IMU orientation")
@@ -322,32 +353,163 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+class HandleLink:
+    """One SocketCAN handle link: reconnect, stall detection, rate trackers."""
+
+    def __init__(self, iface: str, label: str):
+        self.iface = iface
+        self.label = label
+        self.device = None
+        self.trackers = [AxisTracker() for _ in range(7)]
+        self.state = UmaState()
+        self.waiting = True
+        self.hint = ""
+        self.link = "UP"
+        self.prev_total = -1
+        self.last_data = 0.0
+        self.next_open = 0.0
+        self.enc_ready_since = None
+
+    def close(self) -> None:
+        if self.device is not None:
+            try:
+                self.device.disconnect()
+            except Exception:
+                pass
+            self.device = None
+        self.prev_total = -1
+        self.enc_ready_since = None
+        for tracker in self.trackers:
+            tracker.reset()
+
+    def enc_ready(self) -> bool:
+        return all(self.state.mt_sensor_get[i] > 0 for i in ENC_IDX)
+
+    def poll(self, now: float, args, elapsed: float) -> None:
+        self.hint = ""
+        self.link = iface_state(self.iface)
+        if self.link != "UP":
+            # The USB adapter re-enumerates -> kernel drops the interface.
+            if self.device is not None:
+                self.close()
+            self.state = UmaState()
+            self.waiting = True
+            self.hint = (
+                f"{self.iface} is {self.link} — USB adapter re-enumerated? "
+                f"run: sudo ip link set {self.iface} up type can bitrate 1000000"
+            )
+            return
+
+        if self.device is None and now >= self.next_open:
+            try:
+                self.device = UmaBase.open(self.iface)
+                self.prev_total = -1
+                self.last_data = now
+            except Exception as exc:
+                self.device = None
+                self.next_open = now + 0.5
+                self.hint = f"cannot open {self.iface}: {exc}"
+
+        if self.device is None:
+            self.state = UmaState()
+            self.waiting = True
+            self.hint = self.hint or f"reconnecting to {self.iface} ..."
+            return
+
+        self.state = self.device.get_uma_state()
+        total = sum(self.state.mt_sensor_get)
+        if total != self.prev_total:
+            self.prev_total = total
+            self.last_data = now
+
+        has_data = any(self.state.mt_sensor_get)
+        stalled = now - self.last_data
+        self.waiting = not has_data
+
+        if has_data and stalled > 2.0:
+            # Link is up but frames stopped: reopen the socket.
+            self.close()
+            self.next_open = now + 1.0
+            self.state = UmaState()
+            self.waiting = True
+            self.hint = f"no frames for {stalled:.0f}s — reopening {self.iface}"
+            return
+        if not has_data:
+            self.hint = "waiting for encoder frames ..."
+            if args.timeout > 0 and stalled > args.timeout and not args.once:
+                raise SystemExit(
+                    f"[!] No encoder frames on {self.iface} for "
+                    f"{args.timeout:.0f}s. Check handle power, CAN wiring, "
+                    "1 Mbps bitrate, and that no other process owns the bus."
+                )
+
+        if not self.waiting:
+            for i, tracker in enumerate(self.trackers):
+                tracker.update(self.state.mt_sensor_get[i], now)
+
+    def frame(self, now: float, args, elapsed: float, color: bool) -> str:
+        cols = shutil.get_terminal_size((100, 30)).columns
+        return render(
+            self.state,
+            self.trackers,
+            now,
+            iface=self.iface,
+            hz=args.hz,
+            elapsed=elapsed,
+            cols=cols,
+            ascii_mode=args.ascii,
+            color=color,
+            show_imu=args.imu,
+            waiting=self.waiting,
+            simulated=args.simulate,
+            link=self.link,
+            hint=self.hint,
+            label=self.label,
+        )
+
+
+def build_links(args) -> list[HandleLink]:
+    if args.can:
+        label = next(
+            (SIDE_LABELS[s] for s, name in HANDLE_IFACES.items() if name == args.can),
+            args.can,
+        )
+        return [HandleLink(args.can, label)]
+    if args.side == "both":
+        return [
+            HandleLink(HANDLE_IFACES["left"], SIDE_LABELS["left"]),
+            HandleLink(HANDLE_IFACES["right"], SIDE_LABELS["right"]),
+        ]
+    return [HandleLink(HANDLE_IFACES[args.side], SIDE_LABELS[args.side])]
+
+
+def verify_links(links: list[HandleLink]) -> None:
+    """Refuse to read a bus whose USB serial does not match its udev rule."""
+    importers = [link.iface for link in links]
+    try:
+        from piper_common import verify_bus_identities
+    except Exception as exc:  # pyAgxArm missing: still show the bus
+        print(f"[can] 警告：跳过序列号核对（{exc}）", file=sys.stderr)
+        return
+    try:
+        verify_bus_identities(importers)
+    except RuntimeError as exc:
+        raise SystemExit(f"[!] {exc}")
+
+
 def main() -> None:
     args = parse_args()
     if args.hz <= 0:
         sys.exit("[!] --hz must be > 0")
 
-    device = None
-    trackers = [AxisTracker() for _ in range(7)]
+    links = build_links(args)
+    if not args.simulate:
+        verify_links(links)
+
     start = time.monotonic()
     last_draw = 0.0
-    last_data = start
-    prev_total = -1
-    next_open = 0.0
     period = 1.0 / args.hz
     plain_period = 1.0  # non-TTY output cadence
-
-    def close_device() -> None:
-        nonlocal device, prev_total
-        if device is not None:
-            try:
-                device.disconnect()
-            except Exception:
-                pass
-            device = None
-        prev_total = -1
-        for tracker in trackers:
-            tracker.reset()
 
     # SIGTERM must unwind through the `with` block so the terminal is restored.
     def _terminate(_signum, _frame):
@@ -360,108 +522,42 @@ def main() -> None:
             while True:
                 now = time.monotonic()
                 elapsed = now - start
-                hint = ""
+                frames = []
 
-                if args.simulate:
-                    state = simulated_state(elapsed)
-                    waiting = False
-                    link = "SIM"
-                else:
-                    link = iface_state(args.can)
-                    if link != "UP":
-                        # The USB adapter re-enumerates -> kernel drops the
-                        # interface. Keep the screen informative and wait.
-                        if device is not None:
-                            close_device()
-                        state = UmaState()
-                        waiting = True
-                        hint = (
-                            f"{args.can} is {link} — USB adapter re-enumerated? "
-                            f"run: sudo ip link set {args.can} up type can bitrate 1000000"
-                        )
+                for link in links:
+                    if args.simulate:
+                        link.state = simulated_state(elapsed)
+                        link.waiting = False
+                        link.link = "SIM"
+                        link.hint = ""
+                        for i, tracker in enumerate(link.trackers):
+                            tracker.update(link.state.mt_sensor_get[i], now)
                     else:
-                        if device is None and now >= next_open:
-                            try:
-                                device = UmaBase.open(args.can)
-                                prev_total = -1
-                                last_data = now
-                            except Exception as exc:
-                                device = None
-                                next_open = now + 0.5
-                                hint = f"cannot open {args.can}: {exc}"
+                        link.poll(now, args, elapsed)
+                    frames.append(link.frame(now, args, elapsed, screen.color))
 
-                        if device is None:
-                            state = UmaState()
-                            waiting = True
-                            hint = hint or f"reconnecting to {args.can} ..."
-                        else:
-                            state = device.get_uma_state()
-                            total = sum(state.mt_sensor_get)
-                            if total != prev_total:
-                                prev_total = total
-                                last_data = now
-
-                            has_data = any(state.mt_sensor_get)
-                            stalled = now - last_data
-                            waiting = not has_data
-
-                            if has_data and stalled > 2.0:
-                                # Link is up but frames stopped: reopen the socket.
-                                close_device()
-                                next_open = now + 1.0
-                                state = UmaState()
-                                waiting = True
-                                hint = f"no frames for {stalled:.0f}s — reopening {args.can}"
-                            elif not has_data:
-                                hint = "waiting for encoder frames ..."
-
-                            if (
-                                args.timeout > 0
-                                and not has_data
-                                and stalled > args.timeout
-                                and not args.once
-                            ):
-                                raise SystemExit(
-                                    f"[!] No encoder frames on {args.can} for "
-                                    f"{args.timeout:.0f}s. Check handle power, CAN "
-                                    "wiring, 1 Mbps bitrate, and that no other "
-                                    "process owns the bus."
-                                )
-
-                if not waiting:
-                    for i, tracker in enumerate(trackers):
-                        tracker.update(state.mt_sensor_get[i], now)
-
-                cols = shutil.get_terminal_size((100, 30)).columns
-                frame = render(
-                    state,
-                    trackers,
-                    now,
-                    iface=("sim" if args.simulate else args.can),
-                    hz=args.hz,
-                    elapsed=elapsed,
-                    cols=cols,
-                    ascii_mode=args.ascii,
-                    color=screen.color,
-                    show_imu=args.imu,
-                    waiting=waiting,
-                    simulated=args.simulate,
-                    link=link,
-                    hint=hint,
-                )
-
+                frame = "\n".join(frames)
                 tty = sys.stdout.isatty()
                 due = (now - last_draw) >= (period if tty else plain_period)
 
                 if args.once:
-                    if not waiting:
-                        screen.draw(frame)
-                        return
-                    if due:
+                    ready = all(
+                        link.enc_ready() or args.simulate for link in links
+                    )
+                    if ready or due:
                         screen.draw(frame)
                         last_draw = now
+                    if ready:
+                        return
                     if args.timeout > 0 and elapsed > args.timeout:
-                        raise SystemExit(1)
+                        wait = ", ".join(
+                            f"{link.iface} E{[i + 1 for i in ENC_IDX if not link.state.mt_sensor_get[i]]}"
+                            for link in links
+                            if not link.enc_ready() and not args.simulate
+                        )
+                        raise SystemExit(
+                            f"[!] 等待 {args.timeout:.0f}s 仍缺编码器数据：{wait}"
+                        )
                 elif due:
                     screen.draw(frame)
                     last_draw = now
@@ -470,7 +566,8 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
-        close_device()
+        for link in links:
+            link.close()
 
 
 if __name__ == "__main__":

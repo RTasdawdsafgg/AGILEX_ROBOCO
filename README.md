@@ -140,7 +140,28 @@ colcon build
 uv run python tools/show_handle.py --can can0
 uv run python tools/read_arm_joints.py --robot piper_x --can can1
 uv run python tools/teleop_piperx_left.py --live
+uv run python tools/teleop_piperx_left.py --live --imu-mode world
+
+# 双侧同时遥操作：can0/can1 + can3/can2，速度上限 10%
+uv run python tools/teleop_piperx_dual.py --live
+uv run python tools/teleop_piperx_dual.py --live --sides left
+uv run python tools/teleop_piperx_dual.py --live --log dual_errors.log
 ```
+
+`--imu-mode joint`（默认）把 IMU 增量直接加到 J4-J6，J1 转动时末端朝向会跟着转；
+`--imu-mode world` 改为保持末端在基座坐标系中的目标朝向，并用 J4-J6 补偿 J1-J3
+的旋转。世界模式下如果腕部接近限位，界面会显示 `wrist IK residual` 警告。
+
+`teleop_piperx_dual.py` 默认就是 `--imu-mode world`，启动即把双臂移到启动位姿
+`--ready-q`（默认 `0,0.8,-0.8,0,0.5,0` 弧度）并使能，按 `q`
+（或 ESC）退出时会先保持当前位姿再失能。不要用全零当锚点：`piper_x` 预设里
+J2 下限和 J3 上限都是 0°，全零锚点会让这两个关节只能单向动，看起来像"电机不动"。
+需要旧的零位回零行为时显式传 `--ready-q 0,0,0,0,0,0`。
+world 模式的 IMU 安装旋转默认
+`--*-wrist-mount 90,0,90`、`--*-wrist-signs 1,1,1`，与根目录右臂参考脚本
+`teleop_piperx.py` 一致；这是把 IMU 的 pitch/yaw/roll 正确对应到 J4/J5/J6 的关键。
+右侧示教器的 `--right-enc-signs` / `--right-imu-signs` 是按镜像关系给出的初始值，
+第一次实机请用低速确认方向。
 
 也可以激活 venv 后直接运行：
 
@@ -152,6 +173,47 @@ python tools/show_handle.py --can can0
 `tools/teleop_piperx.py` 和 `tools/uma_piperx_map.py` 会优先从
 `3rdparty/UMA_SDK/python` 加载示教器 SDK；如果 submodule 未初始化，则回退到
 venv 里 editable 安装的包。
+
+### 5.1 固定 CAN 名称与只读监视界面
+
+默认约定：
+
+| 接口 | 设备 | USB 序列号（本机） |
+|---|---|---|
+| `can0` | 左示教器 | `004A00254C48570820373330` |
+| `can1` | 左 Piper X | `003300384648570A20303731` |
+| `can2` | 右 Piper X | `0041003C4148570C20343133` |
+| `can3` | 右示教器 | `004100304C48570A20373330` |
+
+USB-CAN 适配器按插拔顺序枚举时可能互换，仓库提供了按 USB 序列号绑定的
+udev 规则：
+
+```bash
+# 先停止遥操作；安装过程会重新触发 net 设备事件
+sudo tools/install_can_udev.sh
+ip -brief link show type can
+```
+
+规则文件在 `tools/udev/80-agilex-can.rules`，每个适配器按 USB 序列号绑定到
+唯一接口名。工具启动时会读取该规则文件，并核对实际接口的序列号；不一致
+（例如未安装 udev 规则、插拔顺序变了）会直接报错，而不是继续动作。
+
+`ensure_can_buses()` 的自动识别只在**同一侧**的接口内进行（左=`can0/can1`，
+右=`can3/can2`），不会因为另一侧没插而跨侧回退。`teleop_piperx_left.py
+--side right` 默认使用 `can3/can2`。
+
+只读可视化监视（需要图形桌面）：
+
+```bash
+uv run python tools/show_handle.py                 # 同时看左右示教器
+uv run python tools/show_handle.py --side right     # 只看右示教器 can3
+uv run python tools/show_handle.py --side right --once
+uv run python tools/can_dashboard.py
+uv run python tools/can_dashboard.py --smoke-test   # 只检查界面能否创建
+```
+
+界面显示总线角色/状态/波特率/USB 序列号，以及示教器 E1-E3、扳机、IMU 和
+机械臂 J1-J6、电机、状态反馈。它不会使能电机、发送运动指令或独占 CAN 总线。
 
 ## 6. 更新 submodule
 

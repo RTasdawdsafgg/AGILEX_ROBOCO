@@ -9,13 +9,24 @@ What it does
   teleop_piperx_direct.py, but J1 is inverted because J1 runs backwards on
   this left arm).
 * IMU roll/pitch/yaw (relative to the start pose) -> J4/J5/J6.
+  The default `--imu-mode joint` adds the IMU delta directly to the wrist
+  joints, so rotating J1 also rotates the flange. `--imu-mode world` keeps
+  the flange orientation in the base frame and solves J4/J5/J6 to compensate
+  J1-J3 rotation.
+* With --live, startup immediately enables all motors and moves all six
+  joints to the ready pose (--ready-q, default 0,0.8,-0.8,0,0.5,0 rad) at
+  --home-speed (default 10%), then starts following from that pose. The stock
+  zero pose sits exactly on the J2/J3 limits (J2 >= 0, J3 <= 0), so anchoring
+  there would leave one direction of each joint unusable; the ready pose
+  leaves travel on both sides. Use --ready-q 0,0,0,0,0,0 for the old homing
+  behaviour, or --no-home to enable and follow from the current pose.
 * Trigger pressed -> gripper closes; trigger released -> gripper opens.
 * Double-click the inner key to toggle the motor enable state:
-    OFF -> double-click : enable all motors, capture the current pose as the
-                          new anchor, start following.
     ON  -> double-click : stop following and disable all motors.
+    OFF -> double-click : enable all motors, capture the current pose as the
+                          new anchor, start following (no second homing).
   Disabling the motors removes the holding torque, so the arm may sink.
-* Speed is hard-capped at 20%.
+* Speed is hard-capped at 20%; startup homing is hard-capped at 10%.
 * ESC exits. On exit the last measured pose is commanded (motors stay
   enabled), so the arm holds instead of jumping.
 
@@ -23,6 +34,7 @@ Run from the repository root:
 
     .venv/bin/python tools/teleop_piperx_left.py                 # dry run
     .venv/bin/python tools/teleop_piperx_left.py --live          # drive arm
+    .venv/bin/python tools/teleop_piperx_left.py --live --imu-mode world
     .venv/bin/python tools/teleop_piperx_left.py --live --imu-signs -1,-1,1
     .venv/bin/python tools/teleop_piperx_left.py --self-test     # offline math
 
@@ -46,9 +58,11 @@ import tty
 import numpy as np
 
 from pyAgxArm.api.constants import ROBOT_JOINT_LIMIT_PRESET
+from pyAgxArm.utiles.mdh_kinematics import get_mdh
 from uma_sdk import UmaBase
 
 from piper_common import (
+    CAN_PAIRS,
     KeyMonitor,
     ensure_can_buses,
     open_piper,
@@ -59,6 +73,11 @@ from show_handle import Screen, paint, mmss
 
 SPEED_CAP = 20
 ENC_IDX = (1, 2, 3)
+# Non-singular startup pose used as the teleoperation anchor. The stock zero
+# pose sits exactly on the J2/J3 preset limits (lo[1] == 0, hi[2] == 0), so an
+# all-zero anchor leaves no travel in the negative J2 / positive J3 direction
+# and those joints look "stuck". Same pose as teleop_piper_test.py:64.
+READY_Q = (0.0, 0.8, -0.8, 0.0, 0.5, 0.0)
 INNER_KEY = {"left": 0x02, "right": 0x01}
 DOUBLE_CLICK = 2
 CLICK_NAMES = {0: "-", 1: "single", 2: "double", 3: "long"}
@@ -68,23 +87,23 @@ YELLOW = "\x1b[33m"
 DIM = "\x1b[2m"
 
 ARM_STATUS = {
-    0x00: "NORMAL",
-    0x01: "EMERGENCY_STOP",
-    0x02: "NO_SOLUTION",
-    0x03: "SINGULAR",
-    0x04: "TARGET_LIMIT",
-    0x05: "JOINT_COMM_ERR",
-    0x06: "BRAKE_NOT_RELEASED",
-    0x07: "COLLISION",
-    0x08: "OVERSPEED_TEACH",
-    0x09: "JOINT_STATUS_ERR",
-    0x0A: "OTHER_ERR",
-    0x0B: "TEACH_RECORD",
-    0x0C: "TEACH_EXEC",
-    0x0D: "TEACH_PAUSE",
-    0x0E: "MAIN_NTC_OVER_TEMP",
-    0x0F: "RESISTOR_NTC_OVER_TEMP",
-    0xFF: "UNKNOWN",
+    0x00: "正常",
+    0x01: "急停",
+    0x02: "无解",
+    0x03: "奇异位形",
+    0x04: "目标超限",
+    0x05: "关节通信错误",
+    0x06: "刹车未释放",
+    0x07: "碰撞",
+    0x08: "示教超速",
+    0x09: "关节状态错误",
+    0x0A: "其他错误",
+    0x0B: "示教记录中",
+    0x0C: "示教执行中",
+    0x0D: "示教暂停",
+    0x0E: "主控温度过高",
+    0x0F: "电阻温度过高",
+    0xFF: "未知",
 }
 
 
@@ -95,10 +114,10 @@ def parse_args(argv=None):
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    p.add_argument("--handle-can", default="can0",
-                   help="handle CAN hint (default can0; auto-detected)")
-    p.add_argument("--arm-can", default="can1",
-                   help="arm CAN hint (default can1; auto-detected)")
+    p.add_argument("--handle-can", default=None,
+                   help="handle CAN hint (default: left=can0, right=can3)")
+    p.add_argument("--arm-can", default=None,
+                   help="arm CAN hint (default: left=can1, right=can2)")
     p.add_argument("--robot", default="piper_x", choices=("piper_x", "piper"))
     p.add_argument("--side", default="left", choices=("left", "right"),
                    help="handle side; selects the inner key id (left=0x02)")
@@ -115,12 +134,33 @@ def parse_args(argv=None):
                    help="arm mounting orientation (default horizontal)")
     p.add_argument("--speed", type=int, default=SPEED_CAP,
                    help=f"speed percent; hard-capped at {SPEED_CAP}")
+    p.add_argument("--home-speed", type=int, default=10,
+                   help="startup homing speed percent; hard-capped at 10")
+    p.add_argument("--home-tol", type=float, default=1.0,
+                   help="startup homing tolerance in degrees (default 1.0)")
+    p.add_argument("--home-timeout", type=float, default=60.0,
+                   help="startup homing timeout in seconds (default 60)")
+    p.add_argument(
+        "--ready-q",
+        default=",".join(f"{v:g}" for v in READY_Q),
+        help="startup pose (J1..J6, rad) and teleoperation anchor; "
+             f"default {','.join(f'{v:g}' for v in READY_Q)}. "
+             "Pass 0,0,0,0,0,0 to home to the stock zero pose",
+    )
+    p.add_argument("--no-home", action="store_true",
+                   help="skip startup homing; enable and follow from the "
+                        "current pose")
     p.add_argument("--enc-signs", default="-1,1,-1",
                    help="E1,E2,E3 -> J1,J2,J3 signs (default -1,1,-1; "
                         "J1 is inverted for this left arm)")
     p.add_argument("--imu-signs", default="-1,-1,1",
-                   help="IMU roll,pitch,yaw -> J4,J5,J6 signs "
+                   help="IMU roll,pitch,yaw signs: joint mode -> J4,J5,J6; "
+                        "world mode -> delta orientation axes "
                         "(default -1,-1,1, matching UMA_Control imu_reverse)")
+    p.add_argument("--imu-mode", choices=("joint", "world"), default="joint",
+                   help="joint: add IMU delta directly to J4-J6 (old behavior); "
+                        "world: keep flange orientation in the base frame and "
+                        "solve J4-J6 to compensate J1-J3")
     p.add_argument("--max-step", type=float, default=0.02,
                    help="max joint change per frame in rad (default 0.02)")
     p.add_argument("--max-follow", type=float, default=0.3,
@@ -145,7 +185,8 @@ def parse_args(argv=None):
     p.add_argument("--no-gripper", action="store_true",
                    help="do not initialize or command the gripper")
     p.add_argument("--live", action="store_true",
-                   help="actually enable motors and send commands")
+                   help="enable motors, home to zero (unless --no-home), and "
+                        "send commands")
     p.add_argument("--no-auto-can", action="store_true",
                    help="do not auto-detect the buses; use the hints as-is")
     p.add_argument("--no-color", action="store_true")
@@ -186,6 +227,39 @@ def joint_limits(robot: str):
     return lo, hi
 
 
+def parse_pose(text, label: str = "--ready-q"):
+    """Parse a 6-value comma separated joint pose in radians."""
+    try:
+        values = [float(v) for v in str(text).replace(" ", "").split(",")]
+    except ValueError:
+        raise SystemExit(f"[!] {label} 需要 6 个用逗号分隔的数字（弧度）")
+    if len(values) != 6:
+        raise SystemExit(f"[!] {label} 需要 6 个用逗号分隔的数字（弧度）")
+    return values
+
+
+def anchor_warnings(anchor, lo, hi, min_travel_deg: float = 15.0):
+    """Describe anchors that leave a joint with little or no travel."""
+    notes = []
+    for i in range(len(anchor)):
+        value = anchor[i]
+        if value < lo[i] - 1e-6 or value > hi[i] + 1e-6:
+            notes.append(
+                f"J{i + 1}={math.degrees(value):+.1f}° 超出限位"
+                f"[{math.degrees(lo[i]):+.1f}°,{math.degrees(hi[i]):+.1f}°]"
+            )
+            continue
+        down_deg = math.degrees(value - lo[i])
+        up_deg = math.degrees(hi[i] - value)
+        if min(down_deg, up_deg) >= min_travel_deg:
+            continue
+        if down_deg < up_deg:
+            notes.append(f"J{i + 1} 只能往 + 方向 {up_deg:.0f}°（- 方向已到限位）")
+        else:
+            notes.append(f"J{i + 1} 只能往 - 方向 {down_deg:.0f}°（+ 方向已到限位）")
+    return notes
+
+
 def clamp(value, low, high):
     return max(low, min(high, value))
 
@@ -209,22 +283,28 @@ def read_status(robot):
         return None
 
 
-def precheck_state(robot, q, lo, hi):
-    """Return hard faults (must clear before enabling)."""
+def precheck_state(robot, q, lo, hi, check_limits: bool = True):
+    """Return hard faults (must clear before enabling).
+
+    ``check_limits=False`` is used for startup homing: a small encoder offset
+    can put the current pose just outside the software limits while zero is
+    still reachable and inside them.
+    """
     hard = []
     st = read_status(robot)
     if st is not None:
         code = int(getattr(st, "arm_status", 0) or 0)
         if code != 0:
-            hard.append(f"arm_status={ARM_STATUS.get(code, f'0x{code:02X}')}")
+            hard.append(f"机械臂状态={ARM_STATUS.get(code, f'0x{code:02X}')}")
         err = int(getattr(st, "err_code", 0) or 0)
         if err:
-            hard.append(f"err_code=0x{err:04X}")
-    for i, value in enumerate(q):
-        if value < lo[i] - 1e-6 or value > hi[i] + 1e-6:
-            hard.append(
-                f"J{i + 1}={math.degrees(value):+.3f} deg outside limits"
-            )
+            hard.append(f"控制器故障码=0x{err:04X}")
+    if check_limits:
+        for i, value in enumerate(q):
+            if value < lo[i] - 1e-6 or value > hi[i] + 1e-6:
+                hard.append(
+                    f"J{i + 1}={math.degrees(value):+.3f}° 超出关节限位"
+                )
     return hard
 
 
@@ -258,6 +338,137 @@ def disable_motors(robot, timeout: float = 5.0) -> bool:
         return False
 
 
+def run_startup_home(robot, args, speed, timeout: float = 5.0, target=None):
+    """Enable the motors and move all joints to ``target`` (default: zero).
+
+    Returns (ok, last_q, reason). The arm is enabled before move_j. On a
+    move failure or timeout an electronic emergency stop is sent before
+    returning. ``target`` is in radians, J1..J6; the tool default is
+    ``READY_Q`` so the teleoperation anchor is not on the J2/J3 limits.
+    """
+    q = read_arm_q(robot)
+    n = len(q)
+    lo, hi = joint_limits(args.robot)
+
+    target = [0.0] * n if target is None else [float(v) for v in target]
+    if len(target) != n:
+        return False, q, f"启动位姿长度 {len(target)} != 关节数 {n}"
+    label = "回零" if all(abs(v) < 1e-12 for v in target) else "回启动位姿"
+
+    hard = precheck_state(robot, q, lo, hi, check_limits=False)
+    if hard:
+        return False, q, f"无法{label}：" + "；".join(hard)
+
+    bad_target = [
+        f"J{i + 1}" for i in range(n) if not lo[i] <= target[i] <= hi[i]
+    ]
+    if bad_target:
+        return False, q, f"{label}目标超出关节限位：" + ", ".join(bad_target)
+
+    outside = [
+        f"J{i + 1}={math.degrees(value):+.3f}"
+        for i, value in enumerate(q)
+        if value < lo[i] - 1e-6 or value > hi[i] + 1e-6
+    ]
+    if outside:
+        print(
+            f"[{label}] 警告：当前位姿略微超出软件限位，正向限位内移动："
+            + ", ".join(outside),
+            flush=True,
+        )
+
+    pos = {
+        "horizontal": robot.OPTIONS.INSTALLATION_POS.HORIZONTAL,
+        "left": robot.OPTIONS.INSTALLATION_POS.LEFT,
+        "right": robot.OPTIONS.INSTALLATION_POS.RIGHT,
+    }[args.installation_pos]
+    robot.set_installation_pos(pos)
+    robot.set_speed_percent(speed)
+    if not enable_motors(robot, timeout):
+        return False, q, "使能超时"
+
+    try:
+        q = read_arm_q(robot)
+    except TimeoutError as exc:
+        return False, q, f"使能后没有关节反馈：{exc}"
+
+    try:
+        robot.move_j(target)
+    except Exception as exc:
+        emergency_stop(robot)
+        return False, q, f"move_j 被控制器拒绝：{exc}"
+
+    def max_deviation(q_now) -> float:
+        return max(
+            abs(math.degrees(q_now[i] - target[i])) for i in range(n)
+        )
+
+    start = time.monotonic()
+    last_q = q
+    last_print = start
+    best_dev = max_deviation(last_q)
+    last_progress = start
+    while True:
+        now = time.monotonic()
+        q_now = read_arm_q_or_none(robot, 0.2)
+        if q_now is not None:
+            last_q = q_now
+        max_dev = max_deviation(last_q)
+
+        if max_dev <= args.home_tol:
+            if sys.stdout.isatty():
+                print()
+            return True, last_q, ""
+
+        if max_dev < best_dev - 0.05:
+            best_dev = max_dev
+            last_progress = now
+
+        st = read_status(robot)
+        motion_code = getattr(st, "motion_status", None) if st else None
+        code = int(getattr(st, "arm_status", -1)) if st else -1
+        err = int(getattr(st, "err_code", 0) or 0) if st else 0
+
+        # motion_status is sometimes latched at 1 from an earlier command.
+        # Only trust it once the arm has had time to start moving and has
+        # made no progress for a full second.
+        if (
+            now - start >= 1.0
+            and motion_code == 1
+            and now - last_progress >= 1.0
+        ):
+            emergency_stop(robot)
+            return False, last_q, (
+                "控制器报告未到达目标位置 "
+                f"（机械臂状态={ARM_STATUS.get(code, code)}，"
+                f"故障码=0x{err:04X}）"
+            )
+
+        if now - start > args.home_timeout:
+            emergency_stop(robot)
+            worst = max(
+                range(n),
+                key=lambda i: abs(last_q[i] - target[i]),
+            )
+            return False, last_q, (
+                f"{label}超时（{args.home_timeout:.1f} 秒），"
+                f"最大偏差 {abs(math.degrees(last_q[worst] - target[worst])):.2f}°"
+                f"（J{worst + 1}）"
+            )
+
+        if now - last_print >= 0.5:
+            line = (
+                f"[{label}] 最大偏差 {max_dev:7.3f}°"
+                f"  motion={motion_code} arm={code} err=0x{err:04X}"
+            )
+            if sys.stdout.isatty():
+                print("\r" + line, end="", flush=True)
+            else:
+                print(line, flush=True)
+            last_print = now
+        time.sleep(0.05)
+
+
 # --------------------------------------------------------------------------- #
 # rotation tools (same conventions as uma_piperx_map.py / UMA_Control)
 # --------------------------------------------------------------------------- #
@@ -289,6 +500,125 @@ def imu_rotation(state) -> np.ndarray:
 def relative_rpy(state, R_base) -> np.ndarray:
     """IMU orientation delta expressed in the anchor frame."""
     return rot_to_rpy(R_base.T @ imu_rotation(state))
+
+
+def rpy_to_rot(roll: float, pitch: float, yaw: float) -> np.ndarray:
+    """Inverse of rot_to_rpy(): Rz(yaw) * Ry(pitch) * Rx(roll)."""
+    cr, sr = math.cos(roll), math.sin(roll)
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    cy, sy = math.cos(yaw), math.sin(yaw)
+    return np.array([
+        [cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
+        [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
+        [-sp, cp * sr, cp * cr],
+    ])
+
+
+def so3_log(R: np.ndarray) -> np.ndarray:
+    """Rotation matrix -> rotation vector, robust near 0 and pi."""
+    cos_t = max(-1.0, min(1.0, (float(np.trace(R)) - 1.0) / 2.0))
+    theta = math.acos(cos_t)
+    if theta < 1e-8:
+        return 0.5 * np.array([
+            R[2, 1] - R[1, 2],
+            R[0, 2] - R[2, 0],
+            R[1, 0] - R[0, 1],
+        ])
+    if abs(theta - math.pi) < 1e-4:
+        vals, vecs = np.linalg.eig(R)
+        axis = vecs[:, int(np.argmin(np.abs(vals - 1.0)))].real
+        norm = float(np.linalg.norm(axis))
+        return axis / max(norm, 1e-12) * theta
+    k = theta / (2.0 * math.sin(theta))
+    return k * np.array([
+        R[2, 1] - R[1, 2],
+        R[0, 2] - R[2, 0],
+        R[1, 0] - R[0, 1],
+    ])
+
+
+class PiperWrist:
+    """Position/orientation helpers for compensating J1-J3 rotation.
+
+    The first three joints define the wrist base frame. Given a desired
+    flange orientation in the arm base frame, solve J4-J6 so the flange keeps
+    that orientation even when J1 (or J2/J3) moves.
+    """
+
+    def __init__(self, robot: str):
+        self.mdh = get_mdh(robot)
+        table = ROBOT_JOINT_LIMIT_PRESET[robot]
+        self.lo = np.array(
+            [table[f"joint{i}"][0] for i in range(1, 7)], dtype=float
+        )
+        self.hi = np.array(
+            [table[f"joint{i}"][1] for i in range(1, 7)], dtype=float
+        )
+
+    @staticmethod
+    def _link(link, q: float) -> np.ndarray:
+        d, a, alpha, offset = link
+        theta = q + offset
+        ca, sa = math.cos(alpha), math.sin(alpha)
+        ct, st = math.cos(theta), math.sin(theta)
+        return np.array([
+            [ct, -st, 0.0, a],
+            [st * ca, ct * ca, -sa, -d * sa],
+            [st * sa, ct * sa, ca, d * ca],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+
+    def _rot(self, values, indices) -> np.ndarray:
+        T = np.eye(4)
+        for i, q in zip(indices, values):
+            T = T @ self._link(self.mdh[i], q)
+        return T[:3, :3]
+
+    def full_rot(self, q) -> np.ndarray:
+        return self._rot(q, range(6))
+
+    def wrist_base_rot(self, q123) -> np.ndarray:
+        return self._rot(q123, range(3))
+
+    def wrist_rot(self, q456) -> np.ndarray:
+        return self._rot(q456, range(3, 6))
+
+    def solve_wrist(self, R_target, seed, iterations: int = 40):
+        """Solve J4-J6 for R_target = R_03(q123) * R_36(q456).
+
+        Returns (q456, residual_rad). Joint limits are enforced; a large
+        residual means the requested orientation is not reachable.
+        """
+        q = np.clip(
+            np.array(seed, dtype=float), self.lo[3:], self.hi[3:]
+        )
+        eps = 1e-5
+        for _ in range(iterations):
+            R_cur = self.wrist_rot(q)
+            err = so3_log(R_target @ R_cur.T)
+            if float(np.linalg.norm(err)) < 1e-4:
+                break
+            J = np.zeros((3, 3))
+            for i in range(3):
+                q2 = q.copy()
+                q2[i] += eps
+                R2 = self.wrist_rot(q2)
+                J[:, i] = so3_log(R2 @ R_cur.T) / eps
+            try:
+                dq = J.T @ np.linalg.solve(
+                    J @ J.T + 1e-4 * np.eye(3), err
+                )
+            except np.linalg.LinAlgError:
+                break
+            step = float(np.linalg.norm(dq))
+            if step > 0.2:
+                dq *= 0.2 / step
+            q = np.clip(q + dq, self.lo[3:], self.hi[3:])
+            if float(np.max(np.abs(dq))) < 1e-7:
+                break
+        R_cur = self.wrist_rot(q)
+        residual = float(np.linalg.norm(so3_log(R_target @ R_cur.T)))
+        return q, residual
 
 
 # --------------------------------------------------------------------------- #
@@ -626,11 +956,29 @@ def self_test() -> int:
         print(f"FAIL wrap unwrap: {step1}")
         ok = False
 
+    # World mode: J1 rotates while the IMU stays fixed. The wrist must
+    # compensate so the flange orientation does not change.
+    wrist = PiperWrist("piper_x")
+    q0 = np.array([0.0, 0.8, -0.8, 0.0, 0.5, 0.0])
+    R0 = wrist.full_rot(q0)
+    q123 = [0.5, q0[1], q0[2]]
+    R_wrist = wrist.wrist_base_rot(q123).T @ R0
+    q456, residual = wrist.solve_wrist(R_wrist, q0[3:])
+    full = wrist.full_rot(q123 + [float(v) for v in q456])
+    if residual > math.radians(1.0) or np.linalg.norm(
+        so3_log(R0 @ full.T)
+    ) > math.radians(1.0):
+        print(
+            "FAIL world wrist compensation: "
+            f"residual={math.degrees(residual):.3f} deg"
+        )
+        ok = False
+
     if SPEED_CAP != 20:
         print("FAIL speed cap")
         ok = False
 
-    print("selftest:", "PASS" if ok else "FAIL")
+    print("自检：", "通过" if ok else "失败")
     return 0 if ok else 1
 
 
@@ -641,9 +989,9 @@ def parse_signs(text: str, label: str):
     try:
         values = tuple(float(v) for v in text.split(","))
     except ValueError:
-        raise SystemExit(f"[!] {label} must be three comma-separated numbers")
+        raise SystemExit(f"[!] {label} 必须是三个用逗号分隔的数字")
     if len(values) != 3 or any(v not in (-1.0, 0.0, 1.0) for v in values):
-        raise SystemExit(f"[!] {label} must be three values from -1, 0, 1")
+        raise SystemExit(f"[!] {label} 必须是 -1、0、1 中的三个值")
     return values
 
 
@@ -657,6 +1005,16 @@ def main() -> int:
         return 2
     speed = max(1, min(SPEED_CAP, args.speed))
     args.speed = speed
+    if args.home_speed > 10:
+        print("[!] --home-speed above 10% is not allowed", file=sys.stderr)
+        return 2
+    home_speed = max(1, min(10, args.home_speed))
+    if args.home_tol <= 0:
+        print("[!] --home-tol must be > 0", file=sys.stderr)
+        return 2
+    if args.home_timeout <= 0:
+        print("[!] --home-timeout must be > 0", file=sys.stderr)
+        return 2
     if args.max_step <= 0:
         print("[!] --max-step must be > 0", file=sys.stderr)
         return 2
@@ -680,10 +1038,13 @@ def main() -> int:
             return 2
 
     # ---- bus detection: never sends frames ---------------------------------
+    side_handle, side_arm = CAN_PAIRS[args.side]
+    handle_hint = args.handle_can or side_handle
+    arm_hint = args.arm_can or side_arm
     try:
         handle_can, arm_can = ensure_can_buses(
-            args.handle_can,
-            args.arm_can,
+            handle_hint,
+            arm_hint,
             auto_detect=not args.no_auto_can,
         )
     except RuntimeError as exc:
@@ -738,6 +1099,7 @@ def main() -> int:
         robot.set_speed_percent(speed)
 
     lo, hi = joint_limits(args.robot)
+    ready_q = parse_pose(args.ready_q)
     try:
         q = read_arm_q(robot)
     except TimeoutError as exc:
@@ -746,6 +1108,7 @@ def main() -> int:
         print(f"[!] no arm joint feedback: {exc}", file=sys.stderr)
         return 2
     n = len(q)
+    wrist = PiperWrist(args.robot)
 
     motors_on = False
     try:
@@ -757,6 +1120,15 @@ def main() -> int:
     print(f"speed         : {speed}% (hard cap {SPEED_CAP}%)")
     print(f"signs         : enc={args.enc_signs}  imu={args.imu_signs}")
     print(f"inner key     : 0x{inner_key:02X}  side={args.side}")
+    if not args.no_home:
+        print(
+            "ready pose    : "
+            + "  ".join(f"J{i + 1}={math.degrees(v):+.1f}" for i, v in enumerate(ready_q))
+            + " deg"
+        )
+        warnings = anchor_warnings(ready_q, lo, hi)
+        if warnings:
+            print("anchor        : [!] " + "；".join(warnings), flush=True)
     print(
         "current      : "
         + "  ".join(f"J{i + 1}={math.degrees(v):+.3f}" for i, v in enumerate(q))
@@ -766,6 +1138,76 @@ def main() -> int:
         f"motors        : {'ON' if motors_on else 'OFF'}"
         + ("" if args.live else "   [DRY RUN: commands will not be sent]")
     )
+
+    if args.live:
+        if args.no_home:
+            print(
+                "[startup] --no-home: enabling motors and following from the "
+                "current pose",
+                flush=True,
+            )
+            try:
+                enabled = enable_motors(robot)
+            except KeyboardInterrupt:
+                print("\n[!] startup interrupted; e-stop sent", file=sys.stderr)
+                emergency_stop(robot)
+                robot.disconnect()
+                handle_device.disconnect()
+                return 130
+            if not enabled:
+                print("[!] enable timed out", file=sys.stderr)
+                robot.disconnect()
+                handle_device.disconnect()
+                return 2
+            robot.set_speed_percent(speed)
+            motors_on = True
+        else:
+            print(
+                f"[startup] enabling motors and moving to the ready pose "
+                f"J=[{','.join(f'{v:g}' for v in ready_q)}] rad at "
+                f"{home_speed}% speed ...",
+                flush=True,
+            )
+            try:
+                ok, q_home, reason = run_startup_home(
+                    robot, args, home_speed, target=ready_q
+                )
+            except KeyboardInterrupt:
+                print(
+                    "\n[!] startup homing interrupted; e-stop sent",
+                    file=sys.stderr,
+                )
+                emergency_stop(robot)
+                robot.disconnect()
+                handle_device.disconnect()
+                return 130
+            if not ok:
+                print(f"[!] startup homing failed: {reason}", file=sys.stderr)
+                emergency_stop(robot)
+                robot.disconnect()
+                handle_device.disconnect()
+                return 2
+            motors_on = True
+            q = q_home
+            robot.set_speed_percent(speed)
+            print("[startup] ready pose reached; following starts now", flush=True)
+
+        try:
+            q = read_arm_q(robot)
+        except TimeoutError as exc:
+            print(f"[!] no arm feedback after startup: {exc}", file=sys.stderr)
+            emergency_stop(robot)
+            robot.disconnect()
+            handle_device.disconnect()
+            return 2
+        print(
+            "current      : "
+            + "  ".join(
+                f"J{i + 1}={math.degrees(v):+.3f}" for i, v in enumerate(q)
+            )
+            + " deg"
+        )
+        print("motors        : ON")
 
     gripper = Gripper(
         effector,
@@ -788,6 +1230,7 @@ def main() -> int:
     q_cmd = list(q)
     target = list(q)
     R_imu_base = None
+    R_anchor = None
     enc_filter = AngleFilter(args.smooth_tau, math.radians(args.deadband))
     imu_filter = AngleFilter(args.imu_tau, math.radians(args.imu_deadband))
     d_enc = [0.0, 0.0, 0.0]
@@ -808,6 +1251,42 @@ def main() -> int:
     seen_events = 0
     last_event = None
     pending_single = {}
+
+    if args.live:
+        # Startup homing already enabled the motors. Capture a fresh handle
+        # sample and begin following immediately; no double-click needed.
+        state = handle_device.get_uma_state()
+        if not handle_ready(state):
+            emergency_stop(robot)
+            print(
+                "[!] handle data lost after startup homing; e-stop sent",
+                file=sys.stderr,
+            )
+            key_monitor.stop()
+            robot.disconnect()
+            handle_device.disconnect()
+            return 2
+        # Anchor at the measured pose (clamped into the preset limits) rather
+        # than at hard-coded zero: after homing to READY_Q a zero anchor would
+        # put J2/J3 back on their limits.
+        anchor = [clamp(v, lo[i], hi[i]) for i, v in enumerate(q)]
+        o = state.imu_orientation_state
+        R_imu_base = quat_to_rot(o.w, o.x, o.y, o.z)
+        now2 = time.monotonic()
+        enc_filter.reset(handle_e(state), now2)
+        imu_filter.reset([0.0, 0.0, 0.0], now2)
+        q_anchor = anchor
+        R_anchor = wrist.full_rot(q_anchor)
+        q_cmd = list(q)
+        target = list(q)
+        trigger = int(clamp(float(state.handle_state.trigger), 0, 100))
+        following = True
+        teleop_start = now2
+        try:
+            gripper_text = gripper.force_sync(trigger, motors_on, False)
+        except Exception as exc:
+            gripper_text = "ERR"
+            warning = f"gripper command failed: {exc}"
 
     try:
         with Screen(color=not args.no_color, interactive=True) as screen, \
@@ -906,6 +1385,7 @@ def main() -> int:
                         enc_filter.reset(handle_e(state), now2)
                         imu_filter.reset([0.0, 0.0, 0.0], now2)
                         q_anchor = list(q)
+                        R_anchor = wrist.full_rot(q_anchor)
                         q_cmd = list(q_anchor)
                         target = list(q_anchor)
                         d_enc = [0.0, 0.0, 0.0]
@@ -968,8 +1448,30 @@ def main() -> int:
                     raw_target = list(q_anchor)
                     for i in range(3):
                         raw_target[i] += enc_signs[i] * d_enc[i]
-                    for i in range(3):
-                        raw_target[3 + i] += imu_signs[i] * d_rpy[i]
+                    q123 = [
+                        clamp(raw_target[i], lo[i], hi[i]) for i in range(3)
+                    ]
+
+                    wrist_warning = ""
+                    if args.imu_mode == "world" and R_anchor is not None:
+                        signed_rpy = [
+                            imu_signs[i] * d_rpy[i] for i in range(3)
+                        ]
+                        R_target = R_anchor @ rpy_to_rot(*signed_rpy)
+                        R_wrist = wrist.wrist_base_rot(q123).T @ R_target
+                        q456, residual = wrist.solve_wrist(
+                            R_wrist, q_cmd[3:6]
+                        )
+                        raw_target[3:6] = [float(v) for v in q456]
+                        if residual > math.radians(3.0):
+                            wrist_warning = (
+                                "wrist IK residual "
+                                f"{math.degrees(residual):.1f} deg"
+                            )
+                    else:
+                        for i in range(3):
+                            raw_target[3 + i] += imu_signs[i] * d_rpy[i]
+
                     target = [clamp(raw_target[i], lo[i], hi[i]) for i in range(n)]
                     limit_flags = [
                         abs(raw_target[i] - target[i]) > 1e-9 for i in range(n)
@@ -998,13 +1500,13 @@ def main() -> int:
                         else:
                             try:
                                 robot.move_js([float(v) for v in q_cmd])
-                                warning = ""
+                                warning = wrist_warning
                             except Exception as exc:
                                 following = False
                                 emergency_stop(robot)
                                 raise SystemExit(f"[!] move_js failed: {exc}")
                     else:
-                        warning = ""
+                        warning = wrist_warning
                 elif following and (stale or not ready):
                     warning = "handle data stale — holding"
                 elif following and q_now is None:

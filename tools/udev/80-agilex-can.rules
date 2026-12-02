@@ -1,0 +1,37 @@
+# AgileX teleop CAN adapters (gs_usb / candleLight, 1d50:606f)
+#
+# Pin each USB-CAN adapter to a stable SocketCAN name by USB serial, so
+# plug order / reboot cannot swap handle and arm buses.
+#
+# Convention:
+#   can0 = left UMA handle     can1 = left Piper X arm
+#   can2 = right Piper X arm   can3 = right UMA handle
+#
+# Install with:
+#   sudo tools/install_can_udev.sh
+#
+# Verify the serials on this machine with:
+#   udevadm info --query=property --path=/sys/class/net/can0 | grep ID_SERIAL_SHORT
+#   udevadm info --query=property --path=/sys/class/net/can1 | grep ID_SERIAL_SHORT
+#   udevadm info --query=property --path=/sys/class/net/can2 | grep ID_SERIAL_SHORT
+#   udevadm info --query=property --path=/sys/class/net/can3 | grep ID_SERIAL_SHORT
+
+# Left UMA teaching handle -> can0
+SUBSYSTEM=="net", ACTION=="add", SUBSYSTEMS=="usb", \
+  ATTRS{idVendor}=="1d50", ATTRS{idProduct}=="606f", \
+  ATTRS{serial}=="004A00254C48570820373330", NAME="can0"
+
+# Left Piper X arm -> can1
+SUBSYSTEM=="net", ACTION=="add", SUBSYSTEMS=="usb", \
+  ATTRS{idVendor}=="1d50", ATTRS{idProduct}=="606f", \
+  ATTRS{serial}=="003300384648570A20303731", NAME="can1"
+
+# Right Piper X arm -> can2
+SUBSYSTEM=="net", ACTION=="add", SUBSYSTEMS=="usb", \
+  ATTRS{idVendor}=="1d50", ATTRS{idProduct}=="606f", \
+  ATTRS{serial}=="0041003C4148570C20343133", NAME="can2"
+
+# Right UMA teaching handle -> can3
+SUBSYSTEM=="net", ACTION=="add", SUBSYSTEMS=="usb", \
+  ATTRS{idVendor}=="1d50", ATTRS{idProduct}=="606f", \
+  ATTRS{serial}=="004100304C48570A20373330", NAME="can3"
