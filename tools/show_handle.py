@@ -257,15 +257,18 @@ def render(
     )
 
     if show_imu:
-        roll, pitch, yaw = quat_to_euler_deg(
-            state.imu_orientation_state.w,
-            state.imu_orientation_state.x,
-            state.imu_orientation_state.y,
-            state.imu_orientation_state.z,
-        )
-        lines.append(
-            f" IMU     roll {roll:>7.1f}  pitch {pitch:>7.1f}  yaw {yaw:>7.1f}  (deg)"
-        )
+        if state.imu_orientation_get == 0:
+            lines.append(paint(DIM, " IMU     waiting for data", color))
+        else:
+            roll, pitch, yaw = quat_to_euler_deg(
+                state.imu_orientation_state.w,
+                state.imu_orientation_state.x,
+                state.imu_orientation_state.y,
+                state.imu_orientation_state.z,
+            )
+            lines.append(
+                f" IMU     roll {roll:>7.1f}  pitch {pitch:>7.1f}  yaw {yaw:>7.1f}  (deg)"
+            )
 
     # -- footer ------------------------------------------------------------
     rates = " ".join(f"E{i}:{trackers[i].rate:>3.0f}" for i in active)
@@ -299,6 +302,7 @@ def simulated_state(elapsed: float) -> UmaState:
     state.imu_orientation_state.x = 0.0
     state.imu_orientation_state.y = 0.0
     state.imu_orientation_state.z = math.sin(elapsed * 0.3)
+    state.imu_orientation_get = frames % AxisTracker.LOOP
 
     if int(elapsed) % 7 == 0 and int(elapsed) > 0:
         state.key1_get = int(elapsed)
@@ -347,7 +351,10 @@ def parse_args() -> argparse.Namespace:
                              "have data) and exit")
     parser.add_argument("--simulate", action="store_true",
                         help="show synthetic data (no hardware)")
-    parser.add_argument("--imu", action="store_true", help="show handle IMU orientation")
+    parser.add_argument("--imu", dest="imu", action="store_true", default=True,
+                        help="show handle IMU orientation (default: shown)")
+    parser.add_argument("--no-imu", dest="imu", action="store_false",
+                        help="hide the IMU orientation line")
     parser.add_argument("--ascii", action="store_true", help="ASCII bars (no Unicode)")
     parser.add_argument("--no-color", action="store_true", help="disable ANSI colors")
     return parser.parse_args()

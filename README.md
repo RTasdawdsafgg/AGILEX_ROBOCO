@@ -210,18 +210,16 @@ File exists` 并丢弃该事件，映射就静默错位了（表现为 `can0` �
 右=`can_rh/can_ra`），不会因为另一侧没插而跨侧回退。`teleop_piperx_left.py
 --side right` 默认使用 `can_rh/can_ra`。
 
-只读可视化监视（需要图形桌面）：
+只读监视（终端界面）：
 
 ```bash
 uv run python tools/show_handle.py                 # 同时看左右示教器
 uv run python tools/show_handle.py --side right     # 只看右示教器 can_rh
 uv run python tools/show_handle.py --side right --once
-uv run python tools/can_dashboard.py
-uv run python tools/can_dashboard.py --smoke-test   # 只检查界面能否创建
 ```
 
-界面显示总线角色/状态/波特率/USB 序列号，以及示教器 E1-E3、扳机、IMU 和
-机械臂 J1-J6、电机、状态反馈。它不会使能电机、发送运动指令或独占 CAN 总线。
+界面显示接口状态，以及示教器 E1-E3、扳机、按键和 IMU 姿态（默认显示，
+`--no-imu` 可关闭）。它不会使能电机、发送运动指令或独占 CAN 总线。
 
 ## 6. 更新 submodule
 
