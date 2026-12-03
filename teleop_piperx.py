@@ -6,9 +6,9 @@
 
 启动时核对 udev 规则里的 USB 序列号并拉起 DOWN 的 CAN 接口；--live 时
 先使能双臂（未使能会因重力下垂），再以 home-speed 回 home-q（默认全零）。
-E1/E2/E3 -> J1/J2/J3；IMU 用旋转矩阵累积相对旋转，再做轴名对齐：
-IMU yaw -> J4、pitch -> J5、roll -> J6。实测旋转方向与 IMU 相反，
-三轴符号默认 -1（左右臂相同）。扣动扳机（>=30%）夹住，松开
+E1/E2/E3 -> J1/J2/J3；IMU 用启动锚点的相对旋转 R_anchor^T @ R_now，
+再做轴名对齐：IMU yaw -> J4、pitch -> J5、roll -> J6。实测旋转方向与
+IMU 相反，三轴符号默认 -1（左右臂相同）。扣动扳机（>=30%）夹住，松开
 （<=10%）张开。
 
 ESC / q 退出：停止跟随，把最后一次指令再发一遍并默认保持使能，因此
@@ -51,7 +51,6 @@ BITRATE = 1_000_000
 MAX_SPEED = 10
 # 单帧跳变保护：超过这个角度就当作数据中断/毛刺，不累加。
 MAX_ENC_STEP = math.radians(30.0)
-MAX_IMU_STEP = math.radians(45.0)
 RULES = Path(__file__).resolve().parent / "tools/udev/80-agilex-can.rules"
 
 # 按实测：IMU yaw -> J4，IMU pitch -> J5，IMU roll -> J6。
@@ -75,7 +74,7 @@ IMU_DEADBAND = math.radians(0.2)
 MAX_STEP = 0.02
 MAX_FOLLOW = 0.3
 
-GRIPPER_OPEN_M = 0.07
+GRIPPER_OPEN_M = 0.1
 GRIPPER_FORCE = 1.0
 GRIPPER_CLOSE_TRIGGER = 30
 GRIPPER_OPEN_TRIGGER = 10
@@ -354,14 +353,15 @@ class Side:
         self.enc_prev = None
         self.enc_acc = None
         self.enc_filt = None
-        self.quat_prev = None
-        self.rot_acc = None
+        self.quat_anchor = None
         self.rot_filt = None
         self.last_t = None
         self.last_sig = None
         self.last_change = 0.0
         self.following = False
         self.warning = ""
+        self.notice = ""
+        self.notice_until = 0.0
         self.resync = False
 
     def connect(self):
@@ -418,25 +418,42 @@ class Side:
         self.arm.set_speed_percent(min(self.args.speed, MAX_SPEED))
         self.q = read_q(self.arm)
 
+    def _set_anchor(self, state, q):
+        """把当前手柄姿态和机械臂姿态设为新锚点，输出不跳。"""
+        self.q_anchor = [clamp(q[i], self.lo[i], self.hi[i]) for i in range(6)]
+        self.q_cmd = list(q)
+        self.enc_prev = handle_enc(state)
+        self.enc_acc = [0.0, 0.0, 0.0]
+        self.enc_filt = [0.0, 0.0, 0.0]
+        self.quat_anchor = handle_quat(state)
+        self.rot_filt = [0.0, 0.0, 0.0]
+
     def anchor(self, now):
         state = self.handle.get_uma_state()
         if not handle_ready(state):
             raise RuntimeError(f"{self.name} 侧示教器未就绪")
-        self.q_anchor = [
-            clamp(self.q[i], self.lo[i], self.hi[i]) for i in range(6)
-        ]
-        self.q_cmd = list(self.q)
-        self.enc_prev = handle_enc(state)
-        self.enc_acc = [0.0, 0.0, 0.0]
-        self.enc_filt = [0.0, 0.0, 0.0]
-        self.quat_prev = handle_quat(state)
-        self.rot_acc = [0.0, 0.0, 0.0]
-        self.rot_filt = [0.0, 0.0, 0.0]
+        self._set_anchor(state, self.q)
         self.last_t = now
         self.last_sig = state_sig(state)
         self.last_change = now
         self.following = True
+        self.notice = ""
+        self.notice_until = 0.0
         self.resync = False
+
+    def reanchor(self, state, now):
+        """数据中断恢复：不追赶中断期间的运动，直接把当前姿态设为新零位。
+
+        中断时机械臂保持不动；恢复后如果继续用旧锚点，机械臂会按限速去
+        追赶操作者在中段转过的角度，这在人手还握着示教器时是危险的。
+        这里采用 clutch 语义：输出保持连续，丢掉中断期间的运动。
+        """
+        self._set_anchor(state, self.q)
+        self.last_t = now
+        self.last_sig = state_sig(state)
+        self.last_change = now
+        self.notice = "数据中断，已按当前姿态重锚（中断期间的运动已丢弃）"
+        self.notice_until = now + 3.0
 
     def poll(self, now):
         state = self.handle.get_uma_state()
@@ -482,11 +499,10 @@ class Side:
         quat = handle_quat(state)
 
         if self.resync:
-            # 数据中断后恢复：以当前值为新起点，不累计中断期间的跳变。
-            self.enc_prev = list(enc)
-            self.quat_prev = quat
+            # 数据中断恢复：采用 clutch 语义，不追赶中断期间的运动。
+            self.reanchor(state, now)
             self.resync = False
-            warning = "数据恢复，已重新同步"
+            warning = ""
         else:
             warning = ""
             enc_jump = False
@@ -504,19 +520,20 @@ class Side:
             if enc_jump:
                 warning = "编码器单帧跳变，已忽略"
 
-            R_prev = quat_to_mat(*self.quat_prev)
-            R_now = quat_to_mat(*quat)
-            step = so3_log(R_prev.T @ R_now)
-            self.quat_prev = quat
-            if float(np.linalg.norm(step)) > MAX_IMU_STEP:
-                warning = "；".join(p for p in (warning, "IMU 单帧跳变，已忽略") if p)
-            else:
-                for i in range(3):
-                    self.rot_acc[i] += float(step[i])
-                    self.rot_filt[i] = filter_axis(
-                        self.rot_filt[i], self.rot_acc[i], dt,
-                        IMU_TAU, IMU_DEADBAND,
-                    )
+        # IMU 是绝对姿态：用启动锚点的相对旋转，一次求出旋转向量。
+        # 不能把每帧的 so3_log 相加：SO(3) 不可交换，摇一圈回到同一姿态后
+        # 累加和一般不为 0，会留下几十度的“零点漂移”。
+        R_anchor = quat_to_mat(*self.quat_anchor)
+        R_now = quat_to_mat(*quat)
+        rel = so3_log(R_anchor.T @ R_now)
+        for i in range(3):
+            self.rot_filt[i] = filter_axis(
+                self.rot_filt[i], float(rel[i]), dt,
+                IMU_TAU, IMU_DEADBAND,
+            )
+
+        if now < self.notice_until:
+            warning = "；".join(p for p in (warning, self.notice) if p)
 
         imu_joint = IMU_TO_JOINT @ np.asarray(self.rot_filt)
         raw = list(self.q_anchor)
