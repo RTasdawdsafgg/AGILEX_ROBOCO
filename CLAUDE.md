@@ -21,6 +21,7 @@ UMA 遥操作示教器 + AgileX Piper 机械臂工具集。`tools/` 是本仓库
   - `teleop_piperx_left.py`：默认 dry-run，`--live` 才驱动；`--live` 启动即使能电机并移动到 `--ready-q`（默认中位姿，会立即运动；`--no-home` 只跳过移动）；速度硬上限 20%。
   - `teleop_piper_test.py`：默认仿真；加 `--arm-can` 只读，`--execute` 才发指令，且速度上限 10%。
   - `teleop_piperx.py`：根目录单文件双侧遥操作入口（左 `can_lh/can_la`、右 `can_rh/can_ra`）。默认 dry-run，`--live` 才使能并回 `--home-q`（默认全零）。ESC/q 退出默认保持使能停在最后姿态，`--disable-on-exit` 才失能；速度硬上限 10%。扳机 >=30% 夹爪闭合、<=10% 张开。
+  - `teleop_piperx_hold.py`：`teleop_piperx.py` 的锚点保持分支，默认 dry-run、安全参数相同。运行中通信中断后不重锚，恢复后按限速追上中断期间的运动（含编码器绝对角追回）；控制器报错时暂停，故障清除后自动恢复。锚点唯一的前提是启动/使能时示教器已在磁吸底座上。
 - 示教器 IMU 轴映射（左右臂相同，实测）：IMU yaw -> -J4、pitch -> -J5、roll -> -J6，详见 `docs/uma_handle_arm_mapping.md`。
 - 速度上限由代码强制：回零/测试/直连脚本 10%，左臂遥操作 20%；不要绕过。
 - 失能、复位、回零可能让机械臂因重力下沉，执行前确认已支撑或放置稳妥。
@@ -49,6 +50,7 @@ uv run python tools/show_handle.py --simulate --once
 - `teleop_piperx_direct.py`：E1/E2/E3 -> J1/J2/J3，J4-J6 保持不动，不使用按键手势。
 - `teleop_piper_test.py`：手柄位姿 -> IK 映射调试/测试，默认仿真。
 - `teleop_piperx.py`：较早的完整遥操作管线（中文界面），默认真机。
+- `teleop_piperx_hold.py`：`teleop_piperx.py` 的锚点保持分支。运行中永不重锚：中断恢复后继续用启动锚点并追上中断期间的运动；E1/E2/E3 用绝对编码器角 + 关节限位还原圈数，中断期间的转动也能恢复；控制器报错暂停、清除后自动恢复。
 - `teleop_piperx_pitch.py`：`teleop_piperx.py` 的实验分支，IMU 改走旋转向量（`--imu-math rotvec`，安装旋转默认 `0,0,0`），无欧拉角奇异，其余行为相同。
 - `uma_piperx_map.py`：只读映射/IK 可视化，不连接从臂。
 - 其余为维护/诊断脚本：`home_piperx.py`、`reset_piperx.py`、`disable_piperx.py`、`check_piperx_zero.py`、`read_arm_joints.py`、`read_handle_joints.py`、`watch_handle_key.py`。
