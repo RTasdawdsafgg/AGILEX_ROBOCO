@@ -8,7 +8,8 @@
 先使能双臂（未使能会因重力下垂），再以 home-speed 回 home-q（默认全零）。
 E1/E2/E3 -> J1/J2/J3；IMU 用旋转矩阵累积相对旋转，再做轴名对齐：
 IMU yaw -> J4、pitch -> J5、roll -> J6。实测旋转方向与 IMU 相反，
-三轴符号默认 -1（左右臂相同）。
+三轴符号默认 -1（左右臂相同）。扣动扳机（>=30%）夹住，松开
+（<=10%）张开。
 
 ESC / q 退出：停止跟随，把最后一次指令再发一遍并默认保持使能，因此
 机械臂停在最后姿态；加 --disable-on-exit 才会失能（失能后会下垂）。
@@ -73,6 +74,11 @@ IMU_TAU = 0.08
 IMU_DEADBAND = math.radians(0.2)
 MAX_STEP = 0.02
 MAX_FOLLOW = 0.3
+
+GRIPPER_OPEN_M = 0.07
+GRIPPER_FORCE = 1.0
+GRIPPER_CLOSE_TRIGGER = 30
+GRIPPER_OPEN_TRIGGER = 10
 
 
 def parse_args():
@@ -222,8 +228,14 @@ def open_arm(channel):
         channel=channel,
     )
     arm = AgxArmFactory.create_arm(cfg)
+    try:
+        effector = arm.init_effector(arm.OPTIONS.EFFECTOR.AGX_GRIPPER)
+    except Exception as exc:
+        print(f"[{channel}] 夹爪初始化失败，继续但不控制夹爪：{exc}",
+              flush=True)
+        effector = None
     arm.connect()
-    return arm
+    return arm, effector
 
 
 def read_q_or_none(arm, timeout=0.1):
@@ -334,6 +346,8 @@ class Side:
 
         self.handle = None
         self.arm = None
+        self.effector = None
+        self.gripper_state = None
         self.q = None
         self.q_anchor = None
         self.q_cmd = None
@@ -359,7 +373,7 @@ class Side:
                 raise TimeoutError(f"{self.handle_can} 示教器未就绪")
             time.sleep(0.05)
             state = self.handle.get_uma_state()
-        self.arm = open_arm(self.arm_can)
+        self.arm, self.effector = open_arm(self.arm_can)
         self.q = read_q(self.arm)
         if self.args.live:
             self.arm.set_installation_pos(
@@ -527,7 +541,30 @@ class Side:
 
         if self.args.live:
             self.arm.move_js([float(v) for v in self.q_cmd])
-        self.warning = warning
+        grip_warning = self.gripper_step(state)
+        self.warning = "；".join(p for p in (warning, grip_warning) if p)
+
+    def gripper_step(self, state):
+        trig = int(clamp(float(state.handle_state.trigger), 0, 100))
+        if trig >= GRIPPER_CLOSE_TRIGGER:
+            want = "CLOSED"
+        elif trig <= GRIPPER_OPEN_TRIGGER:
+            want = "OPEN"
+        else:
+            return ""
+        if want == self.gripper_state:
+            return ""
+        if self.args.live and self.effector is not None:
+            try:
+                self.effector.move_gripper_m(
+                    value=0.0 if want == "CLOSED" else GRIPPER_OPEN_M,
+                    force=GRIPPER_FORCE,
+                )
+            except Exception as exc:
+                self.effector = None
+                return f"夹爪命令失败，已停用夹爪控制: {exc}"
+        self.gripper_state = want
+        return ""
 
     def stop(self):
         if self.arm is None or not self.args.live:
@@ -623,7 +660,10 @@ def draw(sides, elapsed, is_tty):
     for side in sides:
         q = side.q_cmd if side.q_cmd is not None else side.q
         joints = " ".join(f"{math.degrees(v):+7.1f}" for v in q)
-        lines.append(f" {side.name:5s} J1..J6 {joints}  {side.warning}")
+        grip = side.gripper_state or "--"
+        lines.append(
+            f" {side.name:5s} J1..J6 {joints}  grip {grip}  {side.warning}"
+        )
     if is_tty:
         sys.stdout.write(
             "\033[H" + "\n".join(line + "\033[K" for line in lines) + "\033[J"
