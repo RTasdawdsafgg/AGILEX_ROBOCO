@@ -81,8 +81,9 @@ def parse_args():
                    help="单臂回零超时（秒），默认 60")
     p.add_argument("--left-enc-signs", default="-1,1,-1",
                    help="左侧 E1,E2,E3 -> J1,J2,J3 符号")
-    p.add_argument("--right-enc-signs", default="1,1,-1",
-                   help="右侧 E1,E2,E3 -> J1,J2,J3 符号")
+    p.add_argument("--right-enc-signs", default="-1,-1,1",
+                   help="右侧 E1,E2,E3 -> J1,J2,J3 符号"
+                        "（右臂 J2/J3 与左臂相反，J1 同向）")
     p.add_argument("--left-imu-signs", default="-1,-1,-1",
                    help="左侧轴名对齐后 J4,J5,J6 的符号")
     p.add_argument("--right-imu-signs", default="-1,-1,-1",
