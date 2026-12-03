@@ -1,9 +1,6 @@
 [submodule "3rdparty/pyAgxArm"]
 	path = 3rdparty/pyAgxArm
 	url = https://github.com/agilexrobotics/pyAgxArm.git
-[submodule "3rdparty/UMA_Control"]
-	path = 3rdparty/UMA_Control
-	url = https://github.com/agilexrobotics/UMA_Control.git
 [submodule "3rdparty/UMA_SDK"]
 	path = 3rdparty/UMA_SDK
 	url = https://github.com/agilexrobotics/UMA_SDK.git
