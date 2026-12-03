@@ -8,7 +8,8 @@ J4..J6 = IMU 相对启动锚点的 ZYX RPY（度），再经安装旋转和符�
     quat_to_euler() / rpy_to_rot() / rot_to_rpy()
 脚本只负责读 UMA_SDK 状态、做相对旋转的矩阵乘法和终端显示。
 
-只读：不使能、不发送任何运动指令。CAN 接口需已 UP（默认 1 Mbps）。
+只读：不使能、不发送任何运动指令。启动时会自动把 DOWN 的 CAN 接口以
+1 Mbps 拉起（需要 sudo 权限），可用 --no-auto-up 关闭。
 
 用法：
     uv run python tools/show_handle.py
@@ -26,7 +27,9 @@ from __future__ import annotations
 import argparse
 import math
 import os
+import re
 import select
+import subprocess
 import sys
 import termios
 import time
@@ -57,6 +60,10 @@ def parse_args():
     p.add_argument("--imu-mount", default="0,0,0",
                    help="IMU -> 工具系的安装旋转 R,P,Y（度），默认 0,0,0；"
                         "roll/pitch 互换可用 0,0,90 或 0,0,-90")
+    p.add_argument("--no-auto-up", action="store_true",
+                   help="不自动拉起 DOWN 的 CAN 接口")
+    p.add_argument("--bitrate", type=int, default=1_000_000,
+                   help="自动拉起 CAN 接口时使用的波特率，默认 1000000")
     return p.parse_args()
 
 
@@ -68,6 +75,84 @@ def parse3(text, label):
     if len(values) != 3:
         raise SystemExit(f"{label} 需要 3 个数")
     return values
+
+
+def iface_up(iface):
+    try:
+        with open(f"/sys/class/net/{iface}/flags") as fh:
+            flags = int(fh.read().strip(), 16)
+    except OSError:
+        return False
+    return bool(flags & 1)
+
+
+def iface_bitrate(iface):
+    try:
+        out = subprocess.run(
+            ["ip", "-details", "link", "show", iface],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        ).stdout
+    except Exception:
+        return None
+    match = re.search(r"bitrate\s+(\d+)", out)
+    return int(match.group(1)) if match else None
+
+
+def bring_up(iface, bitrate):
+    cmd = ["ip", "link", "set", iface, "up", "type", "can",
+           "bitrate", str(bitrate)]
+    try:
+        if subprocess.run(cmd, capture_output=True, text=True,
+                          timeout=5).returncode == 0 and iface_up(iface):
+            return True
+    except Exception:
+        pass
+
+    # 先试免密 sudo，再在当前终端里交互式 sudo。
+    try:
+        if subprocess.run(["sudo", "-n"] + cmd, capture_output=True,
+                          text=True, timeout=5).returncode == 0:
+            return iface_up(iface)
+    except Exception:
+        pass
+
+    if sys.stdin is not None and sys.stdin.isatty():
+        print(f"[can] 需要 sudo 权限：{' '.join(cmd)}", flush=True)
+        try:
+            subprocess.run(["sudo"] + cmd, timeout=120)
+            return iface_up(iface)
+        except Exception:
+            return False
+
+    return False
+
+
+def ensure_can_up(iface, bitrate):
+    """若 iface 未 UP 则以 bitrate 拉起；已 UP 时不改动其配置。"""
+    if not os.path.exists(f"/sys/class/net/{iface}"):
+        raise SystemExit(
+            f"找不到 CAN 接口 {iface}。检查 USB-CAN 是否插好；"
+            "若接口仍是 can0..can3，先执行 sudo tools/install_can_udev.sh "
+            "固定接口名。"
+        )
+    if iface_up(iface):
+        rate = iface_bitrate(iface)
+        if rate is not None and rate != bitrate:
+            print(
+                f"[can] 警告：{iface} 当前 {rate} bps，期望 {bitrate} bps；"
+                "不会自动修改",
+                flush=True,
+            )
+        return
+    print(f"[can] {iface} 处于 DOWN，正在以 {bitrate} bps 拉起", flush=True)
+    if not bring_up(iface, bitrate):
+        raise SystemExit(
+            f"无法拉起 {iface}；请手动执行："
+            f"sudo ip link set {iface} up type can bitrate {bitrate}"
+        )
+    print(f"[can] {iface} 已 UP", flush=True)
 
 
 def handle_ready(state):
@@ -135,6 +220,9 @@ def main():
     mount_R = np.asarray(
         rpy_to_rot(*[math.radians(v) for v in mount]), dtype=float
     )
+
+    if not args.no_auto_up:
+        ensure_can_up(args.channel, args.bitrate)
 
     try:
         device = UmaBase.open(args.channel)

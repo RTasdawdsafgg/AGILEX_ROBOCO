@@ -9,7 +9,7 @@ UMA 遥操作示教器 + AgileX Piper 机械臂工具集。`tools/` 是本仓库
 - `pyagxarm` 指向 `3rdparty/pyAgxArm`，`uma-sdk` 指向 `3rdparty/UMA_SDK/python`，两者都是 editable 安装；改 SDK 直接改这些 submodule。
 - `3rdparty/UMA_Control` 是 ROS 2 / colcon 工作区，不是 pip 包，不要加入 `pyproject.toml`，`tools/` 下脚本也不依赖 ROS 2。
 - 整个仓库移动位置后执行 `uv sync --reinstall`（editable 安装记录的是绝对路径）。
-- `uv.lock` 需要提交。当前锁文件按清华镜像生成；换网络环境用 `UV_DEFAULT_INDEX=https://pypi.org/simple uv lock` 重建。
+- `uv.lock` 需要提交。当前锁文件按清华镜像生成。
 - 运行脚本用 `uv run python tools/<script>.py ...`。工具之间是顶层 import（如 `from piper_common import ...`），因此直接执行脚本，不要用 `python -m tools.<script>`。
 
 ## 硬件与安全
@@ -20,7 +20,8 @@ UMA 遥操作示教器 + AgileX Piper 机械臂工具集。`tools/` 是本仓库
   - `home_piperx.py`、`reset_piperx.py`、`disable_piperx.py`、`teleop_piperx_direct.py`：默认 dry-run，必须显式 `--yes` 才动作。
   - `teleop_piperx_left.py`：默认 dry-run，`--live` 才驱动；`--live` 启动即使能电机并移动到 `--ready-q`（默认中位姿，会立即运动；`--no-home` 只跳过移动）；速度硬上限 20%。
   - `teleop_piper_test.py`：默认仿真；加 `--arm-can` 只读，`--execute` 才发指令，且速度上限 10%。
-  - `teleop_piperx.py`：**默认真机运行**（`--dry-run` 才是空跑），启动时需输入 `go`，`--yes` 可跳过确认。
+  - `teleop_piperx.py`：根目录单文件双侧遥操作入口（左 `can_lh/can_la`、右 `can_rh/can_ra`）。默认 dry-run，`--live` 才使能并回 `--home-q`（默认全零）。ESC/q 退出默认保持使能停在最后姿态，`--disable-on-exit` 才失能；速度硬上限 10%。
+- 示教器 IMU 轴映射（左右臂相同，实测）：IMU yaw -> -J4、pitch -> -J5、roll -> -J6，详见 `docs/uma_handle_arm_mapping.md`。
 - 速度上限由代码强制：回零/测试/直连脚本 10%，左臂遥操作 20%；不要绕过。
 - 失能、复位、回零可能让机械臂因重力下沉，执行前确认已支撑或放置稳妥。
 - 纯只读工具：`show_handle.py`、`read_handle_joints.py`、`read_arm_joints.py`、`check_piperx_zero.py`、`watch_handle_key.py`、`uma_piperx_map.py`。
