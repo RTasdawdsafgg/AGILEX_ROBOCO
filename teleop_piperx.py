@@ -60,6 +60,20 @@ IMU_TO_JOINT = np.array([
     [1.0, 0.0, 0.0],
 ])
 
+# 实测方向：右臂 J1 与左臂同向，J2/J3 相反；IMU 三轴左右臂都取 -1。
+ENC_SIGNS = {
+    "left": (-1.0, 1.0, -1.0),
+    "right": (-1.0, -1.0, 1.0),
+}
+IMU_SIGNS = (-1.0, -1.0, -1.0)
+
+SMOOTH_TAU = 0.12
+ENC_DEADBAND = math.radians(0.05)
+IMU_TAU = 0.08
+IMU_DEADBAND = math.radians(0.2)
+MAX_STEP = 0.02
+MAX_FOLLOW = 0.3
+
 
 def parse_args():
     p = argparse.ArgumentParser(
@@ -79,38 +93,10 @@ def parse_args():
                    help="回零到位容差（度），默认 1.0")
     p.add_argument("--home-timeout", type=float, default=60.0,
                    help="单臂回零超时（秒），默认 60")
-    p.add_argument("--left-enc-signs", default="-1,1,-1",
-                   help="左侧 E1,E2,E3 -> J1,J2,J3 符号")
-    p.add_argument("--right-enc-signs", default="-1,-1,1",
-                   help="右侧 E1,E2,E3 -> J1,J2,J3 符号"
-                        "（右臂 J2/J3 与左臂相反，J1 同向）")
-    p.add_argument("--left-imu-signs", default="-1,-1,-1",
-                   help="左侧轴名对齐后 J4,J5,J6 的符号")
-    p.add_argument("--right-imu-signs", default="-1,-1,-1",
-                   help="右侧轴名对齐后 J4,J5,J6 的符号")
-    p.add_argument("--smooth-tau", type=float, default=0.12,
-                   help="编码器 EMA 时间常数（秒），默认 0.12")
-    p.add_argument("--deadband", type=float, default=0.05,
-                   help="编码器死区（度），默认 0.05")
-    p.add_argument("--imu-tau", type=float, default=0.08,
-                   help="IMU EMA 时间常数（秒），默认 0.08")
-    p.add_argument("--imu-deadband", type=float, default=0.2,
-                   help="IMU 死区（度），默认 0.2")
-    p.add_argument("--max-step", type=float, default=0.02,
-                   help="每周期最大关节变化（弧度），默认 0.02")
-    p.add_argument("--max-follow", type=float, default=0.3,
-                   help="指令与反馈最大偏差（弧度），默认 0.3")
     p.add_argument("--hz", type=float, default=50.0)
     p.add_argument("--disable-on-exit", action="store_true",
                    help="退出时失能（默认保持使能以维持最后姿态）")
     return p.parse_args()
-
-
-def parse3(text, label):
-    values = [float(v) for v in str(text).split(",")]
-    if len(values) != 3:
-        raise SystemExit(f"{label} 需要 3 个逗号分隔的数")
-    return values
 
 
 def parse6(text, label):
@@ -287,28 +273,6 @@ def disable_arm(arm, timeout=5.0):
         return False
 
 
-def home_arm(arm, target, speed, tol_deg, timeout):
-    """使能并 move_j 到 target，等到位后返回实际关节角。"""
-    if not enable_arm(arm):
-        raise RuntimeError("使能超时")
-    arm.set_speed_percent(speed)
-    arm.move_j(target)
-    deadline = time.monotonic() + timeout
-    err = float("inf")
-    while time.monotonic() < deadline:
-        q = read_q_or_none(arm, 0.3)
-        if q is not None:
-            err = max(
-                abs(math.degrees(q[i] - target[i])) for i in range(6)
-            )
-            if err <= tol_deg:
-                return q
-        time.sleep(0.05)
-    raise TimeoutError(
-        f"回零超时，仍未到 {tol_deg:g}° 容差内（最后误差 {err:.1f}°）"
-    )
-
-
 # --------------------------------------------------------------------------- #
 # 数学
 # --------------------------------------------------------------------------- #
@@ -362,14 +326,8 @@ class Side:
         self.name = name
         self.args = args
         self.handle_can, self.arm_can = SIDES[name]
-        self.enc_signs = parse3(
-            args.left_enc_signs if name == "left" else args.right_enc_signs,
-            "--enc-signs",
-        )
-        self.imu_signs = parse3(
-            args.left_imu_signs if name == "left" else args.right_imu_signs,
-            "--imu-signs",
-        )
+        self.enc_signs = ENC_SIGNS[name]
+        self.imu_signs = IMU_SIGNS
         table = ROBOT_JOINT_LIMIT_PRESET["piper_x"]
         self.lo = [table[f"joint{i}"][0] for i in range(1, 7)]
         self.hi = [table[f"joint{i}"][1] for i in range(1, 7)]
@@ -417,10 +375,26 @@ class Side:
             print(f"[{self.name}] 警告：全零位姿落在 J2 下限 / J3 上限上，"
                   "这两个关节只能单向运动", flush=True)
         print(f"[{self.name}] 使能并回零 {target} ...", flush=True)
-        self.q = home_arm(
-            self.arm, target, min(self.args.home_speed, 10),
-            self.args.home_tol, self.args.home_timeout,
-        )
+        if not enable_arm(self.arm):
+            raise RuntimeError(f"{self.name} 侧使能超时")
+        self.arm.set_speed_percent(min(self.args.home_speed, 10))
+        self.arm.move_j(target)
+        deadline = time.monotonic() + self.args.home_timeout
+        err = float("inf")
+        while time.monotonic() < deadline:
+            q = read_q_or_none(self.arm, 0.3)
+            if q is not None:
+                err = max(
+                    abs(math.degrees(q[i] - target[i])) for i in range(6)
+                )
+                if err <= self.args.home_tol:
+                    self.q = q
+                    break
+            time.sleep(0.05)
+        else:
+            raise TimeoutError(
+                f"{self.name} 侧回零超时，最后误差 {err:.1f}°"
+            )
         self.arm.set_speed_percent(min(self.args.speed, MAX_SPEED))
         print(f"[{self.name}] 回零完成", flush=True)
 
@@ -511,7 +485,7 @@ class Side:
                 self.enc_acc[i] += step
                 self.enc_filt[i] = filter_axis(
                     self.enc_filt[i], self.enc_acc[i], dt,
-                    self.args.smooth_tau, math.radians(self.args.deadband),
+                    SMOOTH_TAU, ENC_DEADBAND,
                 )
             if enc_jump:
                 warning = "编码器单帧跳变，已忽略"
@@ -527,8 +501,7 @@ class Side:
                     self.rot_acc[i] += float(step[i])
                     self.rot_filt[i] = filter_axis(
                         self.rot_filt[i], self.rot_acc[i], dt,
-                        self.args.imu_tau,
-                        math.radians(self.args.imu_deadband),
+                        IMU_TAU, IMU_DEADBAND,
                     )
 
         imu_joint = IMU_TO_JOINT @ np.asarray(self.rot_filt)
@@ -541,19 +514,16 @@ class Side:
         self.q_cmd = [
             clamp(
                 self.q_cmd[i]
-                + clamp(target[i] - self.q_cmd[i],
-                        -self.args.max_step, self.args.max_step),
+                + clamp(target[i] - self.q_cmd[i], -MAX_STEP, MAX_STEP),
                 self.lo[i], self.hi[i],
             )
             for i in range(6)
         ]
-        if self.args.max_follow > 0:
-            self.q_cmd = [
-                clamp(self.q_cmd[i],
-                      self.q[i] - self.args.max_follow,
-                      self.q[i] + self.args.max_follow)
-                for i in range(6)
-            ]
+        self.q_cmd = [
+            clamp(self.q_cmd[i],
+                  self.q[i] - MAX_FOLLOW, self.q[i] + MAX_FOLLOW)
+            for i in range(6)
+        ]
 
         if self.args.live:
             self.arm.move_js([float(v) for v in self.q_cmd])
