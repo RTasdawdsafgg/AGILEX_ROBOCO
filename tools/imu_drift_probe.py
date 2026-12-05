@@ -33,12 +33,12 @@ import tty
 from pathlib import Path
 
 import numpy as np
+from scipy.spatial.transform import Rotation
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from teleop_piperx import quat_to_mat, so3_log  # noqa: E402
 from uma_sdk import UmaBase  # noqa: E402
 
 from show_handle import ensure_can_up, handle_ready  # noqa: E402
@@ -47,6 +47,16 @@ from show_handle import ensure_can_up, handle_ready  # noqa: E402
 # --------------------------------------------------------------------------- #
 # 数学
 # --------------------------------------------------------------------------- #
+def quat_to_mat(w, x, y, z):
+    if w * w + x * x + y * y + z * z < 1e-18:
+        return Rotation.identity().as_matrix()
+    return Rotation.from_quat((x, y, z, w)).as_matrix()
+
+
+def so3_log(rot):
+    return Rotation.from_matrix(rot).as_rotvec()
+
+
 def hat(w):
     return np.array([
         [0.0, -w[2], w[1]],
@@ -65,7 +75,7 @@ def so3_exp(w):
 
 def quat_of(state):
     o = state.imu_orientation_state
-    return (float(o.w), float(o.x), float(o.y), float(o.z))
+    return float(o.w), float(o.x), float(o.y), float(o.z)
 
 
 def rot_of(state):
@@ -175,7 +185,6 @@ def open_handle(channel):
 def static_mode(args):
     device = open_handle(args.can)
     try:
-        state = wait_ready(device)
         print(f"等待 {args.settle:.0f} s 让手柄内部融合收敛 ...", flush=True)
         time.sleep(args.settle)
         state = device.get_uma_state()

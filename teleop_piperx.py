@@ -30,9 +30,10 @@ import sys
 import termios
 import time
 import tty
+from contextlib import suppress
 from pathlib import Path
 
-import numpy as np
+from scipy.spatial.transform import Rotation
 
 from pyAgxArm import (
     AgxArmFactory,
@@ -52,13 +53,6 @@ MAX_SPEED = 10
 # 单帧跳变保护：超过这个角度就当作数据中断/毛刺，不累加。
 MAX_ENC_STEP = math.radians(30.0)
 RULES = Path(__file__).resolve().parent / "tools/udev/80-agilex-can.rules"
-
-# 按实测：IMU yaw -> J4，IMU pitch -> J5，IMU roll -> J6。
-IMU_TO_JOINT = np.array([
-    [0.0, 0.0, 1.0],
-    [0.0, 1.0, 0.0],
-    [1.0, 0.0, 0.0],
-])
 
 # 实测方向：右臂 J1 与左臂同向，J2/J3 相反；IMU 三轴左右臂都取 -1。
 ENC_SIGNS = {
@@ -89,7 +83,7 @@ def parse_args():
     p.add_argument("--speed", type=int, default=MAX_SPEED,
                    help=f"遥操作速度百分比，最大 {MAX_SPEED}")
     p.add_argument("--home-speed", type=int, default=5,
-                   help="启动回零速度百分比，最大 10")
+                   help=f"启动回零速度百分比，最大 {MAX_SPEED}")
     p.add_argument("--home-q", default="0,0,0,0,0,0",
                    help="启动回零目标 J1..J6（弧度），默认全零")
     p.add_argument("--no-home", action="store_true",
@@ -104,15 +98,38 @@ def parse_args():
     return p.parse_args()
 
 
-def parse6(text, label):
-    values = [float(v) for v in str(text).split(",")]
-    if len(values) != 6:
-        raise SystemExit(f"{label} 需要 6 个逗号分隔的数（弧度）")
-    return values
+def home_target(args):
+    """解析并校验 --home-q；在连接硬件之前完成，避免连上后才发现参数错误。"""
+    target = [float(v) for v in str(args.home_q).split(",")]
+    if len(target) != 6:
+        raise SystemExit("--home-q 需要 6 个逗号分隔的数（弧度）")
+    table = ROBOT_JOINT_LIMIT_PRESET["piper_x"]
+    for i in range(6):
+        lo, hi = table[f"joint{i + 1}"]
+        if not lo <= target[i] <= hi:
+            raise SystemExit(f"--home-q J{i + 1} 超出关节限位")
+    if all(abs(v) < 1e-12 for v in target):
+        print("警告：全零位姿落在 J2 下限 / J3 上限上，"
+              "这两个关节只能单向运动", flush=True)
+    return target
 
 
-def clamp(value, low, high):
+def clamp(value: float, low: float, high: float) -> float:
     return max(low, min(high, value))
+
+
+def join_notes(*parts: str) -> str:
+    return "；".join(p for p in parts if p)
+
+
+def slew(current: float, target: float, actual: float,
+         low: float, high: float) -> float:
+    """限幅到关节范围，并限制单周期步长与相对实际位置的超前量。"""
+    step = clamp(target - current, -MAX_STEP, MAX_STEP)
+    return clamp(
+        clamp(current + step, low, high),
+        actual - MAX_FOLLOW, actual + MAX_FOLLOW,
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -155,7 +172,7 @@ def udev_serials():
     return {
         name: serial.upper()
         for serial, name in re.findall(
-            r'ATTRS\{serial\}=="([0-9A-Fa-f]+)"[^#\n]*?NAME="([^"]+)"', text
+            r'ATTRS\{serial}=="([0-9A-Fa-f]+)"[^#\n]*?NAME="([^"]+)"', text
         )
     }
 
@@ -204,10 +221,8 @@ def ensure_buses():
 # 机械臂
 # --------------------------------------------------------------------------- #
 def open_arm(channel):
-    cfg = create_agx_arm_config(
-        robot="piper_x", interface="socketcan", channel=channel
-    )
-    arm = AgxArmFactory.create_arm(cfg)
+    kwargs = dict(robot="piper_x", interface="socketcan", channel=channel)
+    arm = AgxArmFactory.create_arm(create_agx_arm_config(**kwargs))
     arm.connect()
     deadline = time.monotonic() + 15.0
     fw = arm.get_firmware()
@@ -220,12 +235,7 @@ def open_arm(channel):
     profile = resolve_firmware_profile("piper_x", fw["software_version"])
     arm.disconnect()
 
-    cfg = create_agx_arm_config(
-        robot="piper_x",
-        firmeware_version=profile,
-        interface="socketcan",
-        channel=channel,
-    )
+    cfg = create_agx_arm_config(**kwargs, firmeware_version=profile)
     arm = AgxArmFactory.create_arm(cfg)
     try:
         effector = arm.init_effector(arm.OPTIONS.EFFECTOR.AGX_GRIPPER)
@@ -254,73 +264,44 @@ def read_q(arm, timeout=1.0):
     return q
 
 
-def enable_arm(arm, timeout=5.0):
+def set_enabled(arm, enable, timeout=5.0):
+    action = arm.enable if enable else arm.disable
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
-            if arm.enable():
+            if action():
                 return True
         except Exception:
             pass
         time.sleep(0.05)
     try:
-        return all(arm.get_joints_enable_status_list())
+        states = arm.get_joints_enable_status_list()
     except Exception:
         return False
+    return all(states) if enable else not any(states)
+
+
+def enable_arm(arm, timeout=5.0):
+    return set_enabled(arm, True, timeout)
 
 
 def disable_arm(arm, timeout=5.0):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        try:
-            if arm.disable():
-                return True
-        except Exception:
-            pass
-        time.sleep(0.05)
-    try:
-        return not any(arm.get_joints_enable_status_list())
-    except Exception:
-        return False
+    return set_enabled(arm, False, timeout)
+
+
+def arm_status_error(st):
+    if st is None:
+        return 0, 0
+    msg = st.msg
+    return (
+        int(getattr(msg, "arm_status", 0) or 0),
+        int(getattr(msg, "err_code", 0) or 0),
+    )
 
 
 # --------------------------------------------------------------------------- #
 # 数学
 # --------------------------------------------------------------------------- #
-def quat_to_mat(w, x, y, z):
-    n = math.sqrt(w * w + x * x + y * y + z * z)
-    if n < 1e-9:
-        return np.eye(3)
-    w, x, y, z = w / n, x / n, y / n, z / n
-    return np.array([
-        [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
-        [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
-        [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
-    ])
-
-
-def so3_log(R):
-    cos_t = max(-1.0, min(1.0, (float(np.trace(R)) - 1.0) / 2.0))
-    theta = math.acos(cos_t)
-    if theta < 1e-8:
-        return 0.5 * np.array([
-            R[2, 1] - R[1, 2],
-            R[0, 2] - R[2, 0],
-            R[1, 0] - R[0, 1],
-        ])
-    if abs(theta - math.pi) < 1e-4:
-        vals, vecs = np.linalg.eig(R)
-        axis = vecs[:, int(np.argmin(np.abs(vals - 1.0)))].real
-        axis /= max(float(np.linalg.norm(axis)), 1e-12)
-        return axis * theta
-    k = theta / (2.0 * math.sin(theta))
-    return k * np.array([
-        R[2, 1] - R[1, 2],
-        R[0, 2] - R[2, 0],
-        R[1, 0] - R[0, 1],
-    ])
-
-
 def filter_axis(prev, target, dt, tau, deadband):
     """带死区的 EMA；误差小于死区时保持原值。"""
     if abs(target - prev) < deadband:
@@ -338,7 +319,6 @@ class Side:
         self.args = args
         self.handle_can, self.arm_can = SIDES[name]
         self.enc_signs = ENC_SIGNS[name]
-        self.imu_signs = IMU_SIGNS
         table = ROBOT_JOINT_LIMIT_PRESET["piper_x"]
         self.lo = [table[f"joint{i}"][0] for i in range(1, 7)]
         self.hi = [table[f"joint{i}"][1] for i in range(1, 7)]
@@ -353,7 +333,7 @@ class Side:
         self.enc_prev = None
         self.enc_acc = None
         self.enc_filt = None
-        self.quat_anchor = None
+        self.R_anchor = None
         self.rot_filt = None
         self.last_t = None
         self.last_sig = None
@@ -380,27 +360,23 @@ class Side:
                 self.arm.OPTIONS.INSTALLATION_POS.HORIZONTAL
             )
 
-    def home(self):
-        target = parse6(self.args.home_q, "--home-q")
-        for i in range(6):
-            if not self.lo[i] <= target[i] <= self.hi[i]:
-                raise SystemExit(f"{self.name} 侧 --home-q J{i + 1} 超出限位")
-        if all(abs(v) < 1e-12 for v in target):
-            print(f"[{self.name}] 警告：全零位姿落在 J2 下限 / J3 上限上，"
-                  "这两个关节只能单向运动", flush=True)
-        print(f"[{self.name}] 使能并回零 {target} ...", flush=True)
+    def _enable(self, speed):
         if not enable_arm(self.arm):
             raise RuntimeError(f"{self.name} 侧使能超时")
-        self.arm.set_speed_percent(min(self.args.home_speed, 10))
+        self.arm.set_speed_percent(min(speed, MAX_SPEED))
+
+    def home(self, target):
+        print(f"[{self.name}] 使能并回零 {target} ...", flush=True)
+        self._enable(self.args.home_speed)
         self.arm.move_j(target)
         deadline = time.monotonic() + self.args.home_timeout
-        err = float("inf")
+        err: float = float("inf")
         while time.monotonic() < deadline:
             q = read_q_or_none(self.arm, 0.3)
             if q is not None:
-                err = max(
+                err = float(max(
                     abs(math.degrees(q[i] - target[i])) for i in range(6)
-                )
+                ))
                 if err <= self.args.home_tol:
                     self.q = q
                     break
@@ -413,9 +389,7 @@ class Side:
         print(f"[{self.name}] 回零完成", flush=True)
 
     def enable_current(self):
-        if not enable_arm(self.arm):
-            raise RuntimeError(f"{self.name} 侧使能超时")
-        self.arm.set_speed_percent(min(self.args.speed, MAX_SPEED))
+        self._enable(self.args.speed)
         self.q = read_q(self.arm)
 
     def _set_anchor(self, state, q):
@@ -425,11 +399,17 @@ class Side:
         self.enc_prev = handle_enc(state)
         self.enc_acc = [0.0, 0.0, 0.0]
         self.enc_filt = [0.0, 0.0, 0.0]
-        self.quat_anchor = handle_quat(state)
+        self.R_anchor = Rotation.from_quat(handle_quat(state))
         self.rot_filt = [0.0, 0.0, 0.0]
 
-    def anchor(self, now):
-        state = self.handle.get_uma_state()
+    def anchor(self, now, state=None, notice=""):
+        """把当前手柄姿态和机械臂姿态设为新锚点。
+
+        中断恢复时传入 notice，采用 clutch 语义：不追赶中断期间的运动，
+        输出保持连续。中断时机械臂保持不动；若继续用旧锚点，恢复后机械臂
+        会按限速去追赶操作者在中段转过的角度，这在人手握着示教器时是危险的。
+        """
+        state = self.handle.get_uma_state() if state is None else state
         if not handle_ready(state):
             raise RuntimeError(f"{self.name} 侧示教器未就绪")
         self._set_anchor(state, self.q)
@@ -437,23 +417,9 @@ class Side:
         self.last_sig = state_sig(state)
         self.last_change = now
         self.following = True
-        self.notice = ""
-        self.notice_until = 0.0
+        self.notice = notice
+        self.notice_until = now + 3.0 if notice else 0.0
         self.resync = False
-
-    def reanchor(self, state, now):
-        """数据中断恢复：不追赶中断期间的运动，直接把当前姿态设为新零位。
-
-        中断时机械臂保持不动；恢复后如果继续用旧锚点，机械臂会按限速去
-        追赶操作者在中段转过的角度，这在人手还握着示教器时是危险的。
-        这里采用 clutch 语义：输出保持连续，丢掉中断期间的运动。
-        """
-        self._set_anchor(state, self.q)
-        self.last_t = now
-        self.last_sig = state_sig(state)
-        self.last_change = now
-        self.notice = "数据中断，已按当前姿态重锚（中断期间的运动已丢弃）"
-        self.notice_until = now + 3.0
 
     def poll(self, now):
         state = self.handle.get_uma_state()
@@ -477,31 +443,26 @@ class Side:
             return
         self.q = q_now
 
-        st = self.arm.get_arm_status()
-        if st is not None:
-            msg = st.msg
-            code = int(getattr(msg, "arm_status", 0) or 0)
-            err = int(getattr(msg, "err_code", 0) or 0)
-            if code != 0 or err != 0:
-                self.following = False
-                self.q_cmd = list(self.q)
-                self.warning = f"控制器报错 status=0x{code:02X} err=0x{err:04X}"
-                self.resync = True
-                try:
-                    self.arm.move_js([float(v) for v in self.q])
-                except Exception:
-                    pass
-                return
+        code, err = arm_status_error(self.arm.get_arm_status())
+        if code != 0 or err != 0:
+            self.following = False
+            self.q_cmd = list(self.q)
+            self.warning = f"控制器报错 status=0x{code:02X} err=0x{err:04X}"
+            self.resync = True
+            try:
+                self.arm.move_js([float(v) for v in self.q])
+            except Exception:
+                pass
+            return
 
         dt = max(1e-4, min(0.1, now - self.last_t))
         self.last_t = now
         enc = handle_enc(state)
-        quat = handle_quat(state)
 
         if self.resync:
             # 数据中断恢复：采用 clutch 语义，不追赶中断期间的运动。
-            self.reanchor(state, now)
-            self.resync = False
+            self.anchor(now, state,
+                        "数据中断，已按当前姿态重锚（中断期间的运动已丢弃）")
             warning = ""
         else:
             warning = ""
@@ -521,11 +482,11 @@ class Side:
                 warning = "编码器单帧跳变，已忽略"
 
         # IMU 是绝对姿态：用启动锚点的相对旋转，一次求出旋转向量。
-        # 不能把每帧的 so3_log 相加：SO(3) 不可交换，摇一圈回到同一姿态后
+        # 不能把每帧的旋转向量相加：SO(3) 不可交换，摇一圈回到同一姿态后
         # 累加和一般不为 0，会留下几十度的“零点漂移”。
-        R_anchor = quat_to_mat(*self.quat_anchor)
-        R_now = quat_to_mat(*quat)
-        rel = so3_log(R_anchor.T @ R_now)
+        rel = (
+            self.R_anchor.inv() * Rotation.from_quat(handle_quat(state))
+        ).as_rotvec()
         for i in range(3):
             self.rot_filt[i] = filter_axis(
                 self.rot_filt[i], float(rel[i]), dt,
@@ -533,33 +494,24 @@ class Side:
             )
 
         if now < self.notice_until:
-            warning = "；".join(p for p in (warning, self.notice) if p)
+            warning = join_notes(warning, self.notice)
 
-        imu_joint = IMU_TO_JOINT @ np.asarray(self.rot_filt)
+        # 实测：IMU yaw -> J4，pitch -> J5，roll -> J6。
+        imu_joint = (self.rot_filt[2], self.rot_filt[1], self.rot_filt[0])
         raw = list(self.q_anchor)
         for i in range(3):
             raw[i] += self.enc_signs[i] * self.enc_filt[i]
-            raw[3 + i] += self.imu_signs[i] * float(imu_joint[i])
+            raw[3 + i] += IMU_SIGNS[i] * imu_joint[i]
         target = [clamp(raw[i], self.lo[i], self.hi[i]) for i in range(6)]
 
         self.q_cmd = [
-            clamp(
-                self.q_cmd[i]
-                + clamp(target[i] - self.q_cmd[i], -MAX_STEP, MAX_STEP),
-                self.lo[i], self.hi[i],
-            )
-            for i in range(6)
-        ]
-        self.q_cmd = [
-            clamp(self.q_cmd[i],
-                  self.q[i] - MAX_FOLLOW, self.q[i] + MAX_FOLLOW)
+            slew(self.q_cmd[i], target[i], self.q[i], self.lo[i], self.hi[i])
             for i in range(6)
         ]
 
         if self.args.live:
             self.arm.move_js([float(v) for v in self.q_cmd])
-        grip_warning = self.gripper_step(state)
-        self.warning = "；".join(p for p in (warning, grip_warning) if p)
+        self.warning = join_notes(warning, self.gripper_step(state))
 
     def gripper_step(self, state):
         trig = int(clamp(float(state.handle_state.trigger), 0, 100))
@@ -586,13 +538,13 @@ class Side:
     def stop(self):
         if self.arm is None or not self.args.live:
             return
-        q_hold = read_q_or_none(self.arm, 0.2) or self.q_cmd
-        if q_hold is not None:
-            try:
+        q_hold = read_q_or_none(self.arm, 0.2)
+        if q_hold is None:
+            q_hold = self.q_cmd or []
+        if q_hold:
+            with suppress(Exception):
                 self.arm.move_js([float(v) for v in q_hold])
                 time.sleep(0.1)
-            except Exception:
-                pass
         if self.args.disable_on_exit:
             ok = disable_arm(self.arm)
             print(f"[{self.name}] " + ("已失能" if ok else "失能未确认！"),
@@ -604,15 +556,11 @@ class Side:
 
     def close(self):
         if self.handle is not None:
-            try:
+            with suppress(Exception):
                 self.handle.disconnect()
-            except Exception:
-                pass
         if self.arm is not None:
-            try:
+            with suppress(Exception):
                 self.arm.disconnect()
-            except Exception:
-                pass
 
 
 # --------------------------------------------------------------------------- #
@@ -624,7 +572,7 @@ def handle_enc(state):
 
 def handle_quat(state):
     o = state.imu_orientation_state
-    return (o.w, o.x, o.y, o.z)
+    return o.x, o.y, o.z, o.w  # SciPy 的 scalar-last 顺序
 
 
 def handle_ready(state):
@@ -697,44 +645,45 @@ def main():
         args.speed = MAX_SPEED
     if args.home_speed > MAX_SPEED:
         args.home_speed = MAX_SPEED
+    target = home_target(args) if args.live and not args.no_home else None
 
-    sides = [Side("left", args), Side("right", args)]
-    quit_reader = None
+    sides = [Side(name, args) for name in SIDES]
     crashed = False
     try:
         ensure_buses()
         for side in sides:
             side.connect()
 
-        quit_reader = QuitReader().__enter__()
-        if args.live:
-            for side in sides:
-                if args.no_home:
-                    side.enable_current()
-                else:
-                    side.home()
-        now = time.monotonic()
-        for side in sides:
-            side.anchor(now)
-        if not args.live:
-            print("dry-run：不使能、不发指令；加 --live 实机运行", flush=True)
-
-        is_tty = sys.stdout.isatty()
-        period = 1.0 / max(1.0, args.hz)
-        draw_period = 0.1 if is_tty else 1.0
-        last_draw = 0.0
-        start = time.monotonic()
-        while True:
+        with QuitReader() as quit_reader:
+            if args.live:
+                for side in sides:
+                    if args.no_home:
+                        side.enable_current()
+                    else:
+                        side.home(target)
             now = time.monotonic()
-            if quit_reader.pressed():
-                break
             for side in sides:
-                if side.following:
-                    side.poll(now)
-            if now - last_draw >= draw_period:
-                draw(sides, now - start, is_tty)
-                last_draw = now
-            time.sleep(period)
+                side.anchor(now)
+            if not args.live:
+                print("dry-run：不使能、不发指令；加 --live 实机运行",
+                      flush=True)
+
+            is_tty = sys.stdout.isatty()
+            period = 1.0 / max(1.0, args.hz)
+            draw_period = 0.1 if is_tty else 1.0
+            last_draw = 0.0
+            start = time.monotonic()
+            while True:
+                now = time.monotonic()
+                if quit_reader.pressed():
+                    break
+                for side in sides:
+                    if side.following:
+                        side.poll(now)
+                if now - last_draw >= draw_period:
+                    draw(sides, now - start, is_tty)
+                    last_draw = now
+                time.sleep(period)
     except KeyboardInterrupt:
         pass
     except Exception as exc:
@@ -742,15 +691,11 @@ def main():
         if args.live:
             for side in sides:
                 if side.arm is not None:
-                    try:
+                    with suppress(Exception):
                         side.arm.electronic_emergency_stop()
-                    except Exception:
-                        pass
         print(f"错误：{exc}", file=sys.stderr, flush=True)
         return 1
     finally:
-        if quit_reader is not None:
-            quit_reader.__exit__(None, None, None)
         for side in sides:
             if not crashed:
                 try:
