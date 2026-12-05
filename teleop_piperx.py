@@ -5,7 +5,7 @@
     右：示教器 can_rh -> 机械臂 can_ra
 
 启动时核对 udev 规则里的 USB 序列号并拉起 DOWN 的 CAN 接口；--live 时
-先使能双臂（未使能会因重力下垂），再以 home-speed 回 home-q（默认全零）。
+先使能双臂（未使能会因重力下垂），再以 home-speed 回到零位。
 E1/E2/E3 -> J1/J2/J3；IMU 用启动锚点的相对旋转 R_anchor^T @ R_now，
 再做轴名对齐：IMU yaw -> J4、pitch -> J5、roll -> J6。实测旋转方向与
 IMU 相反，三轴符号默认 -1（左右臂相同）。扣动扳机（>=30%）夹住，松开
@@ -84,8 +84,6 @@ def parse_args():
                    help=f"遥操作速度百分比，最大 {MAX_SPEED}")
     p.add_argument("--home-speed", type=int, default=5,
                    help=f"启动回零速度百分比，最大 {MAX_SPEED}")
-    p.add_argument("--home-q", default="0,0,0,0,0,0",
-                   help="启动回零目标 J1..J6（弧度），默认全零")
     p.add_argument("--no-home", action="store_true",
                    help="不回零，使能后从当前位姿开始")
     p.add_argument("--home-tol", type=float, default=1.0,
@@ -96,22 +94,6 @@ def parse_args():
     p.add_argument("--disable-on-exit", action="store_true",
                    help="退出时失能（默认保持使能以维持最后姿态）")
     return p.parse_args()
-
-
-def home_target(args):
-    """解析并校验 --home-q；在连接硬件之前完成，避免连上后才发现参数错误。"""
-    target = [float(v) for v in str(args.home_q).split(",")]
-    if len(target) != 6:
-        raise SystemExit("--home-q 需要 6 个逗号分隔的数（弧度）")
-    table = ROBOT_JOINT_LIMIT_PRESET["piper_x"]
-    for i in range(6):
-        lo, hi = table[f"joint{i + 1}"]
-        if not lo <= target[i] <= hi:
-            raise SystemExit(f"--home-q J{i + 1} 超出关节限位")
-    if all(abs(v) < 1e-12 for v in target):
-        print("警告：全零位姿落在 J2 下限 / J3 上限上，"
-              "这两个关节只能单向运动", flush=True)
-    return target
 
 
 def clamp(value: float, low: float, high: float) -> float:
@@ -365,8 +347,9 @@ class Side:
             raise RuntimeError(f"{self.name} 侧使能超时")
         self.arm.set_speed_percent(min(speed, MAX_SPEED))
 
-    def home(self, target):
-        print(f"[{self.name}] 使能并回零 {target} ...", flush=True)
+    def home(self):
+        target = [0.0] * 6
+        print(f"[{self.name}] 使能并回零位 ...", flush=True)
         self._enable(self.args.home_speed)
         self.arm.move_j(target)
         deadline = time.monotonic() + self.args.home_timeout
@@ -645,7 +628,6 @@ def main():
         args.speed = MAX_SPEED
     if args.home_speed > MAX_SPEED:
         args.home_speed = MAX_SPEED
-    target = home_target(args) if args.live and not args.no_home else None
 
     sides = [Side(name, args) for name in SIDES]
     crashed = False
@@ -660,7 +642,7 @@ def main():
                     if args.no_home:
                         side.enable_current()
                     else:
-                        side.home(target)
+                        side.home()
             now = time.monotonic()
             for side in sides:
                 side.anchor(now)

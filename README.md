@@ -109,11 +109,8 @@ uv run python tools/imu_drift_probe.py --simulate   # 不需要硬件
 # dry-run：会打开 CAN、连接机械臂，但不使能、不发送运动指令
 uv run python teleop_piperx.py
 
-# 实机：使能双臂并回 --home-q；默认全零，会立刻运动
+# 实机：使能双臂并回到零位；会立刻运动
 uv run python teleop_piperx.py --live
-
-# 推荐显式指定启动位姿，避免全零落在 J2 下限 / J3 上限
-uv run python teleop_piperx.py --live --home-q 0,0.8,-0.8,0,0.5,0
 
 # 只在当前位姿使能，不回零
 uv run python teleop_piperx.py --live --no-home
@@ -125,9 +122,10 @@ uv run python teleop_piperx.py --live --disable-on-exit
 uv run python teleop_piperx.py --live --speed 5
 ```
 
-`--live` 启动即使能并移动到 `--home-q`，执行前确认双臂周围无人、无障碍。
-运行中按 `q` / ESC 退出：默认保持使能停在最后姿态；只有加
-`--disable-on-exit` 才会失能。
+`--live` 启动即使能并移动到固定零位 `0,0,0,0,0,0`，执行前确认双臂周围无人、无障碍。
+`piper_x` 预设里 J2 下限和 J3 上限都是 0°，全零位姿会让这两个关节只能单向动；
+需要从当前位姿开始时用 `--no-home`。运行中按 `q` / ESC 退出：默认保持使能停在
+最后姿态；只有加 `--disable-on-exit` 才会失能。
 
 ### 只读检查与诊断
 
@@ -235,11 +233,9 @@ colcon build
 ### 5.1 双侧遥操作入口
 
 `teleop_piperx.py` 不使用 `tools/` 下的旧入口，直接放在仓库根目录。
-`--live` 会先使能双臂，再以 `--home-speed` 回 `--home-q`：
+`--live` 会先使能双臂，再以 `--home-speed` 回到固定零位 `0,0,0,0,0,0`：
 
-- 默认 `--home-q 0,0,0,0,0,0`。`piper_x` 预设里 J2 下限和 J3 上限都是 0°，
-  全零位姿会让这两个关节只能单向动，实机建议显式传
-  `--home-q 0,0.8,-0.8,0,0.5,0`。
+- `piper_x` 预设里 J2 下限和 J3 上限都是 0°，全零位姿会让这两个关节只能单向动。
 - `--no-home` 只使能，不移动。
 - 退出时默认保持使能停在最后姿态；`--disable-on-exit` 才会失能。
 - `--speed` / `--home-speed` 的硬上限都是 10%。
