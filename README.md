@@ -26,7 +26,15 @@ UMA 遥操作示教器 + AgileX 机械臂的工具集。官方仓库以 **git su
 ```toml
 [project]
 requires-python = ">=3.12"
-dependencies = ["numpy>=1.26", "pyagxarm", "uma-sdk"]
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.18.1",
+    "pyagxarm",
+    "pyside6>=6.12.1",
+    "sympy>=1.14.0",
+    "scipy-stubs~=1.18.1",
+    "uma-sdk",
+]
 
 [tool.uv]
 package = false          # 根目录不是要构建的 Python 包
@@ -76,10 +84,89 @@ uv sync
 uv sync                 # 按 lock 同步环境（会删除 lock 之外的包）
 uv sync --inexact       # 同上，但保留你临时装的多余包
 uv sync --locked        # CI 用：lock 与 pyproject 不一致就报错
-uv run python tools/show_handle.py --can can_lh   # 自动 sync 后运行
+uv run python tools/show_handle.py can_lh        # 自动 sync 后运行
 ```
 
 `uv run` 是推荐运行方式，它会先保证环境同步，再执行命令。
+
+## 常用命令
+
+以下命令默认在仓库根目录执行。
+
+### 环境与自检
+
+```bash
+git submodule update --init --recursive   # 首次克隆或 3rdparty 为空时
+uv sync                                    # 按 uv.lock 安装/同步环境
+uv lock --check                            # 检查 lock 是否与 pyproject 一致
+uv run python teleop_piperx.py --help      # 不需要硬件
+uv run python tools/imu_drift_probe.py --simulate   # 不需要硬件
+```
+
+### 双侧遥操作
+
+```bash
+# dry-run：会打开 CAN、连接机械臂，但不使能、不发送运动指令
+uv run python teleop_piperx.py
+
+# 实机：使能双臂并回 --home-q；默认全零，会立刻运动
+uv run python teleop_piperx.py --live
+
+# 推荐显式指定启动位姿，避免全零落在 J2 下限 / J3 上限
+uv run python teleop_piperx.py --live --home-q 0,0.8,-0.8,0,0.5,0
+
+# 只在当前位姿使能，不回零
+uv run python teleop_piperx.py --live --no-home
+
+# 退出时失能（失能后可能因重力下沉）
+uv run python teleop_piperx.py --live --disable-on-exit
+
+# 限速（硬上限 10%）
+uv run python teleop_piperx.py --live --speed 5
+```
+
+`--live` 启动即使能并移动到 `--home-q`，执行前确认双臂周围无人、无障碍。
+运行中按 `q` / ESC 退出：默认保持使能停在最后姿态；只有加
+`--disable-on-exit` 才会失能。
+
+### 只读检查与诊断
+
+```bash
+# 左示教器 can_lh；加 --once 只打印一次快照
+uv run python tools/show_handle.py
+uv run python tools/show_handle.py can_lh --once
+
+# 右示教器 can_rh
+uv run python tools/show_handle.py can_rh --once
+
+# IMU 漂移诊断
+uv run python tools/imu_drift_probe.py --simulate
+uv run python tools/imu_drift_probe.py --static --can can_lh --seconds 60
+uv run python tools/imu_drift_probe.py --live --can can_lh
+```
+
+### 失能
+
+```bash
+# dry-run：只打印关节角和使能状态
+uv run python tools/disable_piperx.py
+
+# 真正失能：会释放电机，机械臂可能因重力下沉
+uv run python tools/disable_piperx.py --yes
+uv run python tools/disable_piperx.py --sides left --yes
+uv run python tools/disable_piperx.py --can can_la --yes
+```
+
+### CAN 接口
+
+```bash
+# 先停止遥操作；安装过程会重新触发 net 设备事件
+sudo tools/install_can_udev.sh
+ip -brief link show type can
+
+# 手动拉起单个接口
+sudo ip link set can_lh up type can bitrate 1000000
+```
 
 ### 改依赖
 
@@ -101,10 +188,11 @@ uv remove <package>
 
 ```bash
 uv run python - <<'PY'
-import uma_sdk, pyAgxArm, numpy
+import uma_sdk, pyAgxArm, numpy, scipy
 print("uma_sdk :", uma_sdk.__file__)
 print("pyAgxArm:", pyAgxArm.__file__)
 print("numpy   :", numpy.__version__)
+print("scipy   :", scipy.__version__)
 PY
 ```
 
@@ -113,8 +201,8 @@ PY
 再跑离线自检：
 
 ```bash
-uv run python tools/teleop_piperx_left.py --self-test
-uv run python tools/uma_piperx_map.py --selftest
+uv run python teleop_piperx.py --help
+uv run python tools/imu_drift_probe.py --simulate
 ```
 
 ## 4. 关于 UMA_Control
@@ -131,50 +219,32 @@ colcon build
 
 `tools/` 下的脚本不依赖 ROS 2。
 
-## 5. 运行 tools
+## 5. 脚本说明
 
 所有脚本都从 `__file__` 推导仓库根目录，因此可以在任意工作目录运行。
-推荐统一用 `uv run`（示例在仓库根目录执行）：
+推荐统一用 `uv run`，常用命令见上面的「常用命令」速查。
 
-```bash
-uv run python tools/show_handle.py --can can_lh
-uv run python tools/read_arm_joints.py --robot piper_x --can can_la
-uv run python tools/teleop_piperx_left.py --live
-uv run python tools/teleop_piperx_left.py --live --imu-mode world
+| 脚本 | 用途 | 默认是否动作 |
+|---|---|---|
+| `teleop_piperx.py` | 双侧遥操作：左 `can_lh/can_la`，右 `can_rh/can_ra` | dry-run；`--live` 才使能/运动 |
+| `tools/show_handle.py` | 只读显示示教器编码器、IMU、扳机和按键 | 只读 |
+| `tools/disable_piperx.py` | 失能 Piper X | dry-run；`--yes` 才失能 |
+| `tools/imu_drift_probe.py` | IMU 漂移诊断与算法对照 | 只读 |
+| `tools/install_can_udev.sh` | 安装 CAN 接口 udev 规则 | 需要 sudo |
 
-# 双侧同时遥操作：can_lh/can_la + can_rh/can_ra，速度上限 10%
-uv run python tools/teleop_piperx_dual.py --live
-uv run python tools/teleop_piperx_dual.py --live --sides left
-uv run python tools/teleop_piperx_dual.py --live --log dual_errors.log
-```
+### 5.1 双侧遥操作入口
 
-`--imu-mode joint`（默认）把 IMU 增量直接加到 J4-J6，J1 转动时末端朝向会跟着转；
-`--imu-mode world` 改为保持末端在基座坐标系中的目标朝向，并用 J4-J6 补偿 J1-J3
-的旋转。世界模式下如果腕部接近限位，界面会显示 `wrist IK residual` 警告。
+`teleop_piperx.py` 不使用 `tools/` 下的旧入口，直接放在仓库根目录。
+`--live` 会先使能双臂，再以 `--home-speed` 回 `--home-q`：
 
-`teleop_piperx_dual.py` 默认就是 `--imu-mode world`，启动即把双臂移到启动位姿
-`--ready-q`（默认 `0,0.8,-0.8,0,0.5,0` 弧度）并使能，按 `q`
-（或 ESC）退出时会先保持当前位姿再失能。不要用全零当锚点：`piper_x` 预设里
-J2 下限和 J3 上限都是 0°，全零锚点会让这两个关节只能单向动，看起来像"电机不动"。
-需要旧的零位回零行为时显式传 `--ready-q 0,0,0,0,0,0`。
-world 模式的 IMU 安装旋转默认
-`--*-wrist-mount 90,0,90`、`--*-wrist-signs 1,1,1`，与根目录右臂参考脚本
-`teleop_piperx.py` 一致；这是把 IMU 的 pitch/yaw/roll 正确对应到 J4/J5/J6 的关键。
-右侧示教器的 `--right-enc-signs` / `--right-imu-signs` 是按镜像关系给出的初始值，
-第一次实机请用低速确认方向。
+- 默认 `--home-q 0,0,0,0,0,0`。`piper_x` 预设里 J2 下限和 J3 上限都是 0°，
+  全零位姿会让这两个关节只能单向动，实机建议显式传
+  `--home-q 0,0.8,-0.8,0,0.5,0`。
+- `--no-home` 只使能，不移动。
+- 退出时默认保持使能停在最后姿态；`--disable-on-exit` 才会失能。
+- `--speed` / `--home-speed` 的硬上限都是 10%。
 
-也可以激活 venv 后直接运行：
-
-```bash
-source .venv/bin/activate
-python tools/show_handle.py --can can_lh
-```
-
-`tools/teleop_piperx.py` 和 `tools/uma_piperx_map.py` 会优先从
-`3rdparty/UMA_SDK/python` 加载示教器 SDK；如果 submodule 未初始化，则回退到
-venv 里 editable 安装的包。
-
-### 5.1 固定 CAN 名称与只读监视界面
+### 5.2 固定 CAN 名称与只读监视界面
 
 默认约定：
 
@@ -206,20 +276,16 @@ File exists` 并丢弃该事件，映射就静默错位了（表现为 `can0` �
 怎么变都稳定。安装脚本会先把旧接口 down 掉再触发改名，并把新接口拉起到
 1 Mbps；如果它报 `is still the kernel name`，拔插一次适配器再跑一遍。
 
-`ensure_can_buses()` 的自动识别只在**同一侧**的接口内进行（左=`can_lh/can_la`，
-右=`can_rh/can_ra`），不会因为另一侧没插而跨侧回退。`teleop_piperx_left.py
---side right` 默认使用 `can_rh/can_ra`。
-
 只读监视（终端界面）：
 
 ```bash
-uv run python tools/show_handle.py                 # 同时看左右示教器
-uv run python tools/show_handle.py --side right     # 只看右示教器 can_rh
-uv run python tools/show_handle.py --side right --once
+uv run python tools/show_handle.py                 # 左示教器 can_lh
+uv run python tools/show_handle.py can_rh          # 右示教器
+uv run python tools/show_handle.py can_lh --once   # 一次快照
 ```
 
-界面显示接口状态，以及示教器 E1-E3、扳机、按键和 IMU 姿态（默认显示，
-`--no-imu` 可关闭）。它不会使能电机、发送运动指令或独占 CAN 总线。
+界面显示 E1-E3、扳机、按键和 IMU 姿态；按 `r` 重新锚点，`q`/ESC 退出。
+它不会使能电机、发送运动指令或独占 CAN 总线。
 
 ## 6. 更新 submodule
 
