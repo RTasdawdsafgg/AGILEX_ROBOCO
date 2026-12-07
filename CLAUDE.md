@@ -73,11 +73,13 @@ UMA 遥操作示教器 + AgileX Piper 机械臂工具集。根目录 `teleop_pip
 
 ```bash
 uv run python -m py_compile teleop_piperx.py \
-    tools/disable_piperx.py tools/imu_drift_probe.py tools/show_handle.py
+    tools/disable_piperx.py tools/imu_drift_probe.py tools/show_handle.py \
+    tools/read_motor_current_torque.py
 uv run python teleop_piperx.py --help
 uv run python tools/imu_drift_probe.py --simulate
 uv run python tools/disable_piperx.py --help
 uv run python tools/show_handle.py --help
+uv run python tools/read_motor_current_torque.py --help
 uv lock --check
 ```
 
@@ -98,6 +100,11 @@ uv lock --check
   核对；默认 dry-run。
 - `tools/imu_drift_probe.py`：IMU 漂移诊断；已直接使用 SciPy，不反向依赖
   `teleop_piperx.py`。
+- `tools/read_motor_current_torque.py`：被动只读打印每个关节的电机电流和力矩
+  估算。直接开 SocketCAN 套接字并只接收 `0x251~0x256`（内核过滤），不建
+  pyAgxArm 会话、不发帧、不拉起接口，可与 `teleop_piperx.py --live` 并行；
+  torque 按 `current × k × b × c` 本地计算（`--model` 默认 `piper_x`）。
+  默认左右两臂、5 Hz，`--once` 单次、`--sides`/`--can` 选臂、`--hz` 调频率。
 - `tools/install_can_udev.sh`：安装 `tools/udev/80-agilex-can.rules`，把四个 USB-CAN
   固定为 `can_lh/can_la/can_ra/can_rh` 并拉起到 1 Mbps；需要 root，先停止遥操作。
   如果报 `is still the kernel name`，拔插适配器后重跑。
